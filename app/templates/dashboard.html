@@ -43,6 +43,7 @@
       <div><span>累计使用流量</span><strong id="stat-traffic">0 B</strong></div>
       <div><span>剩余时间</span><strong id="stat-eta">—</strong></div>
       <div><span>已完成总数</span><strong id="stat-completed">0</strong></div>
+      <div><span>重复跳过</span><strong id="stat-duplicates">0</strong></div>
     </div>
   </article>
 
@@ -278,7 +279,7 @@ function displayFileName(value) {
 
 function renderHistory(data) {
   const rows = (data.items || []).map((item) => {
-    const canOpen = ['completed', 'skipped'].includes(item.status);
+    const canOpen = ['completed', 'skipped'].includes(item.status) && item.available !== false;
     const mediaUrl = `/api/downloads/${item.id}/media`;
     const fileName = displayFileName(item.file_name);
     const isVideo = ['video', 'video_note', 'animation'].includes(item.media_type);
@@ -299,7 +300,7 @@ function renderHistory(data) {
     } else if (canOpen && isVideo) {
       mediaPreview = `<button class="history-thumbnail history-video-thumbnail" type="button" data-play-media data-media-url="${mediaUrl}" data-media-title="${TMD.escape(fileName)}" aria-label="播放视频：${TMD.escape(fileName)}"><span class="history-video-art" aria-hidden="true"></span><span class="history-play-badge" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9 7.5v9l7-4.5-7-4.5Z"></path></svg></span>${mediaTypeIconHtml(item.media_type, 'history-type-badge')}</button>`;
     }
-    const errorHint = item.status === 'failed' && item.error
+    const errorHint = ['failed', 'skipped'].includes(item.status) && item.error
       ? `<small class="history-error" title="${TMD.escape(item.error)}">${TMD.escape(item.error)}</small>`
       : '';
     return `<tr>
@@ -418,6 +419,7 @@ function renderStatus(data) {
   document.getElementById('stat-eta').textContent = formatDuration(summary.eta_seconds);
   document.getElementById('stat-chats').textContent = summary.enabled_count ?? chats.filter((chat) => chat.enabled).length;
   document.getElementById('stat-completed').textContent = summary.completed_count ?? 0;
+  document.getElementById('stat-duplicates').textContent = summary.duplicate_count ?? 0;
   document.getElementById('stat-overall').textContent = `${percent.toFixed(0)}%`;
   document.getElementById('overall-ring').style.setProperty('--value', percent);
   document.getElementById('overall-progress-bar').style.width = `${percent}%`;

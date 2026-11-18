@@ -58,7 +58,14 @@ def test_initialize_migrates_download_retry_columns(tmp_path: Path):
         columns = {
             row[1] for row in connection.execute("PRAGMA table_info(downloads)")
         }
-    assert {"attempt_count", "error_code", "next_retry_at"} <= columns
+    assert {
+        "attempt_count",
+        "error_code",
+        "next_retry_at",
+        "media_unique_id",
+        "content_hash",
+        "duplicate_of_id",
+    } <= columns
 
     record = database.get_download(1)
     assert record is not None
@@ -134,6 +141,61 @@ def test_download_history_filters_and_traffic_total(tmp_path: Path):
         statuses=("failed",),
     ) == 1
     assert database.download_traffic_bytes() == 475
+
+
+def test_completed_download_fingerprint_lookup_ignores_duplicate_records(
+    tmp_path: Path,
+):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    chat = database.upsert_chat("@fingerprint", "Fingerprint")
+    source_id = database.create_download(
+        chat["id"],
+        "Fingerprint",
+        1,
+        "/downloads/source.mp4",
+        "video",
+        100,
+        "telegram-unique",
+    )
+    database.update_download(
+        source_id,
+        status="completed",
+        content_hash="a" * 64,
+    )
+    duplicate_id = database.create_download(
+        chat["id"],
+        "Fingerprint",
+        2,
+        "/downloads/renamed.mp4",
+        "video",
+        100,
+        "telegram-other",
+    )
+    database.update_download(
+        duplicate_id,
+        status="skipped",
+        error_code="Duplicate",
+        duplicate_of_id=source_id,
+        content_hash="a" * 64,
+    )
+
+    by_unique = database.completed_downloads_matching(
+        media_unique_id="telegram-unique"
+    )
+    by_hash = database.completed_downloads_matching(
+        content_hash="a" * 64,
+        total_size=100,
+    )
+    alias = database.completed_downloads_matching(
+        media_unique_id="telegram-other",
+        include_duplicates=True,
+    )
+
+    assert [item["id"] for item in by_unique] == [source_id]
+    assert [item["id"] for item in by_hash] == [source_id]
+    assert [item["id"] for item in alias] == [duplicate_id]
+    assert database.duplicate_download_count() == 1
 
 
 def test_database_backup_preserves_settings_and_channels(tmp_path: Path):

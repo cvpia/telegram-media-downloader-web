@@ -2,7 +2,7 @@
 
 基于 FastAPI 重写的 Telegram 媒体下载器。目标是把原项目需要手工编辑 YAML、进入终端完成首次登录的流程，改成浏览器内一次完成。
 
-当前版本：**3.15.0**
+当前版本：**3.16.0**
 
 ## 功能
 - `/` 提供沉浸式产品官网，登录后的视频首页位于 `/home`，下载监控位于 `/dashboard`
@@ -29,6 +29,7 @@
 - 下载历史支持成功/失败分类筛选、页码跳转和直接输入页码跳转
 - 下载监控显示当前已下载进度和累计使用流量
 - 下载引擎按设置值并发预取 Telegram 分块，默认 3 路；遇到限流或异常时自动降速，稳定后逐步恢复
+- 全局去重覆盖所有频道：相同 Telegram 文件在下载前直接跳过；独立重传的同内容文件使用 SHA-256 内容指纹识别，保留第一份，不再保存不同名字的重复文件
 - 下载中断后保留临时文件，重新开始时自动恢复历史未完成任务并从已下载的分块继续传输
 - 当前下载队列完成后自动优先重试失败资源，再进入任务完成状态
 - 最大并发下载数同时作用于频道内与频道间任务，可在 1 至 10 路之间即时调整
@@ -126,7 +127,7 @@ python scripts/build_github_pages.py
 Docker Hub 镜像：
 
 ```bash
-docker pull xxoo520zls/telegram-media-downloader-web:3.15.0
+docker pull xxoo520zls/telegram-media-downloader-web:3.16.0
 ```
 
 也可以直接使用 Compose 构建并启动（配置中的 `image` 会同步标记本地构建结果）：
@@ -173,7 +174,7 @@ docker run -d \
   -v "$PWD/data:/data" \
   -v "$PWD/downloads:/downloads" \
   --restart unless-stopped \
-  xxoo520zls/telegram-media-downloader-web:3.15.0
+  xxoo520zls/telegram-media-downloader-web:3.16.0
 ```
 
 ## 本地开发

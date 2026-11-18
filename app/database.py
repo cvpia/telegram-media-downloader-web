@@ -78,6 +78,9 @@ class Database:
             error TEXT,
             error_code TEXT,
             next_retry_at TEXT,
+            media_unique_id TEXT,
+            content_hash TEXT,
+            duplicate_of_id INTEGER,
             started_at TEXT NOT NULL,
             finished_at TEXT,
             FOREIGN KEY(chat_id) REFERENCES chats(id) ON DELETE CASCADE,
@@ -134,6 +137,34 @@ class Database:
                 connection.execute("ALTER TABLE downloads ADD COLUMN error_code TEXT")
             if "next_retry_at" not in download_columns:
                 connection.execute("ALTER TABLE downloads ADD COLUMN next_retry_at TEXT")
+            if "media_unique_id" not in download_columns:
+                connection.execute(
+                    "ALTER TABLE downloads ADD COLUMN media_unique_id TEXT"
+                )
+            if "content_hash" not in download_columns:
+                connection.execute("ALTER TABLE downloads ADD COLUMN content_hash TEXT")
+            if "duplicate_of_id" not in download_columns:
+                connection.execute(
+                    "ALTER TABLE downloads ADD COLUMN duplicate_of_id INTEGER"
+                )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_downloads_unique_id
+                    ON downloads(media_unique_id, status)
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_downloads_content_hash
+                    ON downloads(content_hash, status)
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_downloads_size_status
+                    ON downloads(total_size, status)
+                """
+            )
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self._lock, self._connect() as connection:
@@ -449,20 +480,25 @@ class Database:
         file_name: str,
         media_type: str,
         total_size: int,
+        media_unique_id: str | None = None,
     ) -> int:
         with self._lock, self._connect() as connection:
             connection.execute(
                 """
                 INSERT INTO downloads(
                     chat_id, chat_title, message_id, file_name, media_type,
-                    total_size, downloaded_size, attempt_count, status, started_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'downloading', ?)
+                    total_size, downloaded_size, attempt_count, status,
+                    media_unique_id, content_hash, duplicate_of_id, started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'downloading', ?, NULL, NULL, ?)
                 ON CONFLICT(chat_id, message_id) DO UPDATE SET
                     chat_title = excluded.chat_title,
                     file_name = excluded.file_name,
                     media_type = excluded.media_type,
                     total_size = excluded.total_size,
                     status = 'downloading',
+                    media_unique_id = excluded.media_unique_id,
+                    content_hash = NULL,
+                    duplicate_of_id = NULL,
                     error = NULL,
                     error_code = NULL,
                     next_retry_at = NULL,
@@ -476,6 +512,7 @@ class Database:
                     file_name,
                     media_type,
                     total_size,
+                    media_unique_id,
                     utc_now(),
                 ),
             )
@@ -498,6 +535,9 @@ class Database:
         error_code: str | None | object = _UNSET,
         attempt_count: int | None = None,
         next_retry_at: str | None | object = _UNSET,
+        media_unique_id: str | None = None,
+        content_hash: str | None = None,
+        duplicate_of_id: int | None = None,
     ) -> None:
         fields: list[str] = []
         values: list[Any] = []
@@ -527,6 +567,15 @@ class Database:
         if next_retry_at is not _UNSET:
             fields.append("next_retry_at = ?")
             values.append(next_retry_at)
+        if media_unique_id is not None:
+            fields.append("media_unique_id = ?")
+            values.append(media_unique_id)
+        if content_hash is not None:
+            fields.append("content_hash = ?")
+            values.append(content_hash)
+        if duplicate_of_id is not None:
+            fields.append("duplicate_of_id = ?")
+            values.append(duplicate_of_id)
         if not fields:
             return
         values.append(download_id)
@@ -553,6 +602,57 @@ class Database:
                 (chat_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def completed_downloads_matching(
+        self,
+        *,
+        media_unique_id: str | None = None,
+        total_size: int | None = None,
+        content_hash: str | None = None,
+        exclude_id: int | None = None,
+        limit: int = 100,
+        include_duplicates: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Find completed downloads with matching Telegram/file fingerprints."""
+
+        clauses = [
+            "status IN ('completed', 'skipped')",
+            "file_name <> ''",
+        ]
+        if not include_duplicates:
+            clauses.append("COALESCE(error_code, '') <> 'Duplicate'")
+        values: list[Any] = []
+        if media_unique_id:
+            clauses.append("media_unique_id = ?")
+            values.append(media_unique_id)
+        if total_size is not None:
+            clauses.append("total_size = ?")
+            values.append(max(0, int(total_size)))
+        if content_hash:
+            clauses.append("content_hash = ?")
+            values.append(content_hash)
+        if exclude_id is not None:
+            clauses.append("id <> ?")
+            values.append(int(exclude_id))
+        values.append(max(1, min(int(limit), 1000)))
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM downloads
+                WHERE {' AND '.join(clauses)}
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                values,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def duplicate_download_count(self) -> int:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS count FROM downloads WHERE error_code = 'Duplicate'"
+            ).fetchone()
+        return int(row["count"])
 
     def download_counts(self) -> dict[str, int]:
         with self._lock, self._connect() as connection:

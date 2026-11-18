@@ -865,6 +865,7 @@ def test_media_preview_direct_download_and_history_api(
     )
     assert success_history.json()["total"] == 2
     assert success_history.json()["counts"]["success"] == 2
+    assert all(item["available"] is True for item in success_history.json()["items"])
     assert failed_history.json()["total"] == 0
     assert failed_history.json()["status"] == "failed"
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import mimetypes
 import re
@@ -49,6 +50,7 @@ CIRCUIT_BREAKER_FAILURE_THRESHOLD = 5
 DOWNLOAD_PROGRESS_PERSIST_SECONDS = 2.0
 RESOURCE_SNAPSHOT_TTL_SECONDS = 5.0
 AUTO_RETRY_FAILED_LIMIT = 500
+CONTENT_HASH_CHUNK_SIZE = 1024 * 1024
 
 
 class PermanentDownloadError(RuntimeError):
@@ -105,6 +107,22 @@ def media_name_stem(media_type: str, message: Any, file_name: str | None) -> str
         if caption:
             return caption
     return original_stem
+
+
+def media_unique_id(media: Any) -> str:
+    """Return Telegram's stable file identifier when available."""
+
+    return str(getattr(media, "file_unique_id", "") or "").strip()
+
+
+def file_sha256(path: Path, chunk_size: int = CONTENT_HASH_CHUNK_SIZE) -> str:
+    """Compute a SHA-256 fingerprint without loading the file into memory."""
+
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        while chunk := file.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def format_is_allowed(
@@ -235,6 +253,8 @@ class DownloaderService:
         self._consecutive_terminal_failures = 0
         self._resource_cache: dict[str, Any] | None = None
         self._resource_cache_at = 0.0
+        self._duplicate_lock = asyncio.Lock()
+        self._active_unique_claims: dict[str, asyncio.Future[None]] = {}
         self._transfer_gate = AdaptiveTransferGate(
             self._configured_concurrency_limit
         )
@@ -317,6 +337,10 @@ class DownloaderService:
         counts = counter() if callable(counter) else {}
         traffic_counter = getattr(self.database, "download_traffic_bytes", None)
         total_traffic = int(traffic_counter() or 0) if callable(traffic_counter) else 0
+        duplicate_counter = getattr(self.database, "duplicate_download_count", None)
+        duplicate_count = (
+            int(duplicate_counter() or 0) if callable(duplicate_counter) else 0
+        )
         now = time.monotonic()
         active = [self._active_snapshot(item, now) for item in self._active.values()]
         total_downloaded = sum(int(item.get("downloaded") or 0) for item in active)
@@ -353,6 +377,7 @@ class DownloaderService:
                 "completed_count": int(counts.get("completed", 0)),
                 "failed_count": int(counts.get("failed", 0)),
                 "retry_wait_count": int(counts.get("retry_wait", 0)),
+                "duplicate_count": duplicate_count,
                 "terminal_count": terminal_count,
             },
             "resource": self._resource_snapshot(),
@@ -389,6 +414,8 @@ class DownloaderService:
             counts.get("skipped", 0)
         )
         failed_count = int(counts.get("failed", 0))
+        for item in items:
+            item["available"] = self._is_local_file_available(item)
         return {
             "items": items,
             "total": total,
@@ -402,6 +429,131 @@ class DownloaderService:
                 "failed": failed_count,
             },
         }
+
+    def _local_file_path(self, record: dict[str, Any]) -> Path | None:
+        raw_path = str(record.get("file_name") or "").strip()
+        if not raw_path:
+            return None
+        root = self.settings.download_dir().resolve()
+        path = Path(raw_path).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError:
+            return None
+        return path
+
+    def _is_local_file_available(self, record: dict[str, Any]) -> bool:
+        path = self._local_file_path(record)
+        return bool(path and path.is_file())
+
+    def _duplicate_source(self, record: dict[str, Any]) -> dict[str, Any] | None:
+        """Resolve a duplicate alias back to the record that owns the local file."""
+
+        if self._is_local_file_available(record):
+            return record
+        duplicate_of_id = record.get("duplicate_of_id")
+        getter = getattr(self.database, "get_download", None)
+        if duplicate_of_id and callable(getter):
+            source = getter(int(duplicate_of_id))
+            if source is not None and self._is_local_file_available(source):
+                return source
+        return None
+
+    async def _find_duplicate(
+        self,
+        *,
+        media_unique: str = "",
+        total_size: int | None = None,
+        content_hash: str | None = None,
+        exclude_id: int,
+    ) -> dict[str, Any] | None:
+        """Find an existing local file with the same Telegram ID or content hash."""
+
+        finder = getattr(self.database, "completed_downloads_matching", None)
+        if not callable(finder):
+            return None
+        if media_unique:
+            unique_matches = finder(
+                media_unique_id=media_unique,
+                exclude_id=exclude_id,
+                limit=50,
+                include_duplicates=True,
+            )
+            for candidate in unique_matches:
+                source = self._duplicate_source(candidate)
+                if source is not None:
+                    return source
+
+        if not content_hash or not total_size or total_size <= 0:
+            return None
+        hash_matches = finder(
+            content_hash=content_hash,
+            total_size=total_size,
+            exclude_id=exclude_id,
+            limit=50,
+            include_duplicates=True,
+        )
+        for candidate in hash_matches:
+            source = self._duplicate_source(candidate)
+            if source is not None:
+                return source
+
+        size_matches = finder(
+            total_size=total_size,
+            exclude_id=exclude_id,
+            limit=500,
+            include_duplicates=True,
+        )
+        for candidate in size_matches:
+            source = self._duplicate_source(candidate)
+            if source is None:
+                continue
+            path = self._local_file_path(source)
+            if path is None:
+                continue
+            candidate_hash = str(source.get("content_hash") or "")
+            if not candidate_hash:
+                try:
+                    candidate_hash = await asyncio.to_thread(file_sha256, path)
+                except OSError:
+                    continue
+                self.database.update_download(
+                    int(source["id"]), content_hash=candidate_hash
+                )
+            if candidate_hash == content_hash:
+                return source
+        return None
+
+    def _mark_duplicate(
+        self,
+        *,
+        record_id: int,
+        destination: Path,
+        duplicate: dict[str, Any],
+        media_unique: str,
+        content_hash: str | None,
+        downloaded_size: int,
+    ) -> None:
+        duplicate_id = int(duplicate["id"])
+        duplicate_name = Path(str(duplicate.get("file_name") or "")).name
+        duplicate_channel = str(duplicate.get("chat_title") or "未知频道")
+        message = (
+            f"检测到重复文件，已跳过：与记录 #{duplicate_id} 内容相同"
+            f"（{duplicate_channel} / {duplicate_name}）"
+        )
+        self.database.update_download(
+            record_id,
+            status="skipped",
+            downloaded_size=downloaded_size,
+            file_name=str(destination),
+            error=message,
+            error_code="Duplicate",
+            next_retry_at=None,
+            media_unique_id=media_unique or None,
+            content_hash=content_hash,
+            duplicate_of_id=duplicate_id,
+        )
+        self._record_terminal_success()
 
     @staticmethod
     def _format_size(value: int) -> str:
@@ -425,16 +577,11 @@ class DownloaderService:
             statuses=("completed", "skipped"),
             media_types=("video", "video_note", "animation"),
         )
-        root = self.settings.download_dir().resolve()
         groups: dict[int, dict[str, Any]] = {}
         total = 0
         for row in rows:
-            path = Path(str(row.get("file_name", ""))).resolve()
-            try:
-                path.relative_to(root)
-            except ValueError:
-                continue
-            if not path.is_file():
+            path = self._local_file_path(row)
+            if path is None or not path.is_file():
                 continue
             chat_id = int(row["chat_id"])
             group = groups.get(chat_id)
@@ -549,6 +696,34 @@ class DownloaderService:
         await self._transfer_gate.set_limit(limit)
         async with self._concurrency_condition:
             self._concurrency_condition.notify_all()
+
+    @asynccontextmanager
+    async def _claim_unique_transfer(self, media_unique: str):
+        """Serialize identical Telegram files so only the first one downloads."""
+
+        if not media_unique:
+            yield
+            return
+        loop = asyncio.get_running_loop()
+        claim: asyncio.Future[None] | None = None
+        while claim is None:
+            async with self._duplicate_lock:
+                existing = self._active_unique_claims.get(media_unique)
+                if existing is None:
+                    claim = loop.create_future()
+                    self._active_unique_claims[media_unique] = claim
+                else:
+                    wait_for = existing
+            if claim is None:
+                await wait_for
+        try:
+            yield
+        finally:
+            async with self._duplicate_lock:
+                if self._active_unique_claims.get(media_unique) is claim:
+                    self._active_unique_claims.pop(media_unique, None)
+                if not claim.done():
+                    claim.set_result(None)
 
     @asynccontextmanager
     async def _download_slot(self):
@@ -1054,20 +1229,21 @@ class DownloaderService:
         previous_attempts: int = 0,
         respect_control: bool = False,
     ) -> bool:
-        async with self._download_slot():
-            return await self._perform_download_message(
-                message=message,
-                media=media,
-                media_type=media_type,
-                file_name=file_name,
-                chat_id=chat_id,
-                chat_title=chat_title,
-                destination_override=destination_override,
-                client_override=client_override,
-                chat_ref=chat_ref,
-                previous_attempts=previous_attempts,
-                respect_control=respect_control,
-            )
+        async with self._claim_unique_transfer(media_unique_id(media)):
+            async with self._download_slot():
+                return await self._perform_download_message(
+                    message=message,
+                    media=media,
+                    media_type=media_type,
+                    file_name=file_name,
+                    chat_id=chat_id,
+                    chat_title=chat_title,
+                    destination_override=destination_override,
+                    client_override=client_override,
+                    chat_ref=chat_ref,
+                    previous_attempts=previous_attempts,
+                    respect_control=respect_control,
+                )
 
     async def _read_telegram_chunk(
         self,
@@ -1125,6 +1301,7 @@ class DownloaderService:
         )
         destination.parent.mkdir(parents=True, exist_ok=True)
         total_size = int(getattr(media, "file_size", 0) or 0)
+        media_unique = media_unique_id(media)
         record_id = self.database.create_download(
             chat_id,
             chat_title,
@@ -1132,8 +1309,24 @@ class DownloaderService:
             str(destination),
             media_type,
             total_size,
+            media_unique or None,
         )
         partial = partial_download_path(destination)
+
+        duplicate = await self._find_duplicate(
+            media_unique=media_unique,
+            exclude_id=record_id,
+        )
+        if duplicate is not None:
+            self._mark_duplicate(
+                record_id=record_id,
+                destination=destination,
+                duplicate=duplicate,
+                media_unique=media_unique,
+                content_hash=None,
+                downloaded_size=0,
+            )
+            return True
 
         def file_size(path: Path) -> int:
             try:
@@ -1258,6 +1451,7 @@ class DownloaderService:
                         media_type, media = detected
                         file_name = getattr(media, "file_name", None)
                         total_size = int(getattr(media, "file_size", 0) or 0)
+                        media_unique = media_unique_id(media)
 
                     start_size = resumable_download_offset(partial, total_size)
                     downloaded = start_size
@@ -1285,6 +1479,7 @@ class DownloaderService:
                         error=None,
                         error_code=None,
                         next_retry_at=None,
+                        media_unique_id=media_unique or None,
                     )
 
                     file_id = getattr(media, "file_id", None)
@@ -1375,17 +1570,41 @@ class DownloaderService:
                         )
                     if completed_size <= 0:
                         raise RuntimeError("Telegram 未返回下载文件")
-                    partial.replace(destination)
-                    self.database.update_download(
-                        record_id,
-                        status="completed",
-                        downloaded_size=completed_size,
-                        file_name=str(destination),
-                        attempt_count=attempt,
-                        error=None,
-                        error_code=None,
-                        next_retry_at=None,
-                    )
+                    content_hash = await asyncio.to_thread(file_sha256, partial)
+                    async with self._duplicate_lock:
+                        duplicate = await self._find_duplicate(
+                            media_unique=media_unique,
+                            total_size=completed_size,
+                            content_hash=content_hash,
+                            exclude_id=record_id,
+                        )
+                        if duplicate is not None:
+                            self._mark_duplicate(
+                                record_id=record_id,
+                                destination=destination,
+                                duplicate=duplicate,
+                                media_unique=media_unique,
+                                content_hash=content_hash,
+                                downloaded_size=completed_size,
+                            )
+                            try:
+                                partial.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            return True
+                        partial.replace(destination)
+                        self.database.update_download(
+                            record_id,
+                            status="completed",
+                            downloaded_size=completed_size,
+                            file_name=str(destination),
+                            attempt_count=attempt,
+                            error=None,
+                            error_code=None,
+                            next_retry_at=None,
+                            media_unique_id=media_unique or None,
+                            content_hash=content_hash,
+                        )
                     self._record_terminal_success()
                     return True
                 except asyncio.CancelledError:

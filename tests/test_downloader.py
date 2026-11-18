@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.database import Database
 from app.downloader import (
     AUTO_RETRY_FAILED_LIMIT,
     CIRCUIT_BREAKER_FAILURE_THRESHOLD,
@@ -16,6 +17,7 @@ from app.downloader import (
     build_destination,
     build_group_destination,
     detect_media,
+    file_sha256,
     format_is_allowed,
     media_extension,
     partial_download_path,
@@ -194,6 +196,7 @@ def test_downloader_snapshot_reports_speed_progress_and_disk(tmp_path: Path):
         "completed_count": 2,
         "failed_count": 1,
         "retry_wait_count": 1,
+        "duplicate_count": 0,
         "terminal_count": 4,
     }
     assert snapshot["active"][0]["percent"] == 50.0
@@ -669,6 +672,220 @@ async def test_download_resumes_from_partial_chunk(tmp_path: Path, monkeypatch):
     assert destination.read_bytes() == payload
     assert not partial.exists()
     assert any(update[1].get("status") == "completed" for update in updates)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_unique_file_skips_without_network_request(
+    tmp_path: Path, monkeypatch
+):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    first_chat = database.upsert_chat("@first", "First Channel")
+    second_chat = database.upsert_chat("@second", "Second Channel")
+    first_file = tmp_path / "First Channel" / "original.mp4"
+    first_file.parent.mkdir(parents=True)
+    first_file.write_bytes(b"same-video-bytes")
+    first_id = database.create_download(
+        first_chat["id"],
+        "First Channel",
+        1,
+        str(first_file),
+        "video",
+        len(b"same-video-bytes"),
+        "telegram-unique-shared",
+    )
+    database.update_download(
+        first_id,
+        status="completed",
+        downloaded_size=len(b"same-video-bytes"),
+        content_hash=file_sha256(first_file),
+    )
+
+    async def unexpected_client():
+        raise AssertionError("duplicate must be skipped before Telegram access")
+
+    service = DownloaderService(
+        database,
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            max_concurrent_downloads=lambda: 3,
+        ),
+        SimpleNamespace(get_client=unexpected_client),
+    )
+    destination = tmp_path / "Second Channel" / "renamed.mp4"
+
+    success = await service._perform_download_message(
+        message=SimpleNamespace(id=2),
+        media=SimpleNamespace(
+            file_id="telegram-file-2",
+            file_unique_id="telegram-unique-shared",
+            file_size=len(b"same-video-bytes"),
+        ),
+        media_type="video",
+        file_name="renamed.mp4",
+        chat_id=second_chat["id"],
+        chat_title="Second Channel",
+        destination_override=destination,
+    )
+
+    record = next(
+        item for item in database.recent_downloads(limit=10)
+        if item["message_id"] == 2
+    )
+    assert success is True
+    assert record["status"] == "skipped"
+    assert record["error_code"] == "Duplicate"
+    assert record["duplicate_of_id"] == first_id
+    assert record["downloaded_size"] == 0
+    assert not destination.exists()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_unique_file_downloads_only_once(
+    tmp_path: Path, monkeypatch
+):
+    payload = b"same-concurrent-media"
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    first_chat = database.upsert_chat("@first", "First Channel")
+    second_chat = database.upsert_chat("@second", "Second Channel")
+    calls = []
+
+    class FakeClient:
+        async def get_file(self, file_id, file_size, offset, limit=0):
+            calls.append(offset)
+            yield payload
+
+    service = DownloaderService(
+        database,
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            max_concurrent_downloads=lambda: 2,
+        ),
+        SimpleNamespace(get_client=lambda: _async_value(FakeClient())),
+    )
+    monkeypatch.setattr("app.downloader.FileId.decode", lambda file_id: file_id)
+
+    async def run(message_id, chat_id, chat_title, destination):
+        return await service._download_message(
+            message=SimpleNamespace(id=message_id),
+            media=SimpleNamespace(
+                file_id="same-file-id",
+                file_unique_id="same-unique-id",
+                file_size=len(payload),
+            ),
+            media_type="video",
+            file_name=destination.name,
+            chat_id=chat_id,
+            chat_title=chat_title,
+            destination_override=destination,
+        )
+
+    first_destination = tmp_path / "First Channel" / "one.mp4"
+    second_destination = tmp_path / "Second Channel" / "two.mp4"
+    results = await asyncio.gather(
+        run(1, first_chat["id"], "First Channel", first_destination),
+        run(2, second_chat["id"], "Second Channel", second_destination),
+    )
+
+    records = {
+        item["message_id"]: item for item in database.recent_downloads(limit=10)
+    }
+    completed = next(item for item in records.values() if item["status"] == "completed")
+    duplicate = next(item for item in records.values() if item["status"] == "skipped")
+    assert results == [True, True]
+    assert calls == [0]
+    assert duplicate["error_code"] == "Duplicate"
+    assert duplicate["duplicate_of_id"] == completed["id"]
+    if completed["message_id"] == 1:
+        assert first_destination.exists()
+        assert not second_destination.exists()
+    else:
+        assert second_destination.exists()
+        assert not first_destination.exists()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_content_across_channels_skips_different_name(
+    tmp_path: Path, monkeypatch
+):
+    payload = b"identical-content-different-name"
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    first_chat = database.upsert_chat("@first", "First Channel")
+    second_chat = database.upsert_chat("@second", "Second Channel")
+    first_file = tmp_path / "First Channel" / "one.mp4"
+    first_file.parent.mkdir(parents=True)
+    first_file.write_bytes(payload)
+    first_id = database.create_download(
+        first_chat["id"],
+        "First Channel",
+        1,
+        str(first_file),
+        "video",
+        len(payload),
+        "telegram-unique-one",
+    )
+    database.update_download(
+        first_id,
+        status="completed",
+        downloaded_size=len(payload),
+    )
+    calls = []
+
+    class FakeClient:
+        async def get_file(self, file_id, file_size, offset, limit=0):
+            calls.append((offset, limit))
+            yield payload
+
+    telegram = SimpleNamespace(get_client=lambda: _async_value(FakeClient()))
+    service = DownloaderService(
+        database,
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            max_concurrent_downloads=lambda: 3,
+        ),
+        telegram,
+    )
+    monkeypatch.setattr("app.downloader.FileId.decode", lambda file_id: file_id)
+    destination = tmp_path / "Second Channel" / "completely-renamed.mp4"
+
+    success = await service._perform_download_message(
+        message=SimpleNamespace(id=2),
+        media=SimpleNamespace(
+            file_id="telegram-file-two",
+            file_unique_id="telegram-unique-two",
+            file_size=len(payload),
+        ),
+        media_type="video",
+        file_name="completely-renamed.mp4",
+        chat_id=second_chat["id"],
+        chat_title="Second Channel",
+        destination_override=destination,
+    )
+
+    record = next(
+        item for item in database.recent_downloads(limit=10)
+        if item["message_id"] == 2
+    )
+    source = database.get_download(first_id)
+    assert success is True
+    assert calls == [(0, 1)]
+    assert record is not None
+    assert record["status"] == "skipped"
+    assert record["error_code"] == "Duplicate"
+    assert record["duplicate_of_id"] == first_id
+    assert record["downloaded_size"] == len(payload)
+    assert not destination.exists()
+    assert not partial_download_path(destination).exists()
+    assert source is not None
+    assert source["content_hash"] == file_sha256(first_file)
+    alias_duplicate = await service._find_duplicate(
+        media_unique="telegram-unique-two",
+        exclude_id=999,
+    )
+    assert alias_duplicate is not None
+    assert alias_duplicate["id"] == first_id
 
 
 @pytest.mark.asyncio
