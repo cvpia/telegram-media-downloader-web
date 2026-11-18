@@ -9,12 +9,17 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 IMAGE_NAME = "xxoo520zls/telegram-media-downloader-web"
 
 
-def test_docker_build_uses_aliyun_apt_mirror() -> None:
+def test_docker_build_uses_domestic_mirrors() -> None:
     dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    dockerignore = (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8")
 
     mirror_rewrite = "sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g'"
+    assert "ARG PYTHON_IMAGE=docker.m.daocloud.io/library/python:3.12-slim" in dockerfile
+    assert "ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/" in dockerfile
+    assert "PIP_TRUSTED_HOST=mirrors.aliyun.com" in dockerfile
     assert mirror_rewrite in dockerfile
     assert dockerfile.index(mirror_rewrite) < dockerfile.index("&& apt-get update")
+    assert ".run" in dockerignore.splitlines()
 
 
 def test_release_version_is_consistent_across_distribution_metadata() -> None:

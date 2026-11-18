@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.16.1
+
+- Docker 构建默认使用 DaoCloud 的 Python 基础镜像与阿里云 PyPI 镜像，降低国内拉取和安装依赖的失败率。
+- Dockerfile 新增 `PYTHON_IMAGE`、`PIP_INDEX_URL`、`PIP_TRUSTED_HOST` 构建参数，便于切换镜像源。
+- 构建上下文忽略 `.run` 测试目录，并支持通过本机代理执行构建和 Docker Hub 推送。
+- Web 端版本同步更新为 3.16.1。
+
 ## 3.16.0
 
 - 新增跨频道全局去重：下载前先比较 Telegram `file_unique_id`，同一媒体即使换了文件名、发到其他频道也会直接跳过。
