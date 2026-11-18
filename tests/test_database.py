@@ -104,9 +104,13 @@ def test_download_history_filters_and_traffic_total(tmp_path: Path):
     skipped_id = database.create_download(
         chat["id"], "History", 3, "/downloads/three.mp4", "video", 300
     )
+    audio_id = database.create_download(
+        chat["id"], "History", 4, "/downloads/four.mp3", "audio", 25
+    )
     database.update_download(completed_id, status="completed", downloaded_size=100)
     database.update_download(failed_id, status="failed", downloaded_size=50)
     database.update_download(skipped_id, status="skipped", downloaded_size=300)
+    database.update_download(audio_id, status="completed", downloaded_size=25)
 
     success = database.recent_downloads(
         terminal_only=True,
@@ -117,13 +121,19 @@ def test_download_history_filters_and_traffic_total(tmp_path: Path):
         statuses=("failed",),
     )
 
-    assert {item["id"] for item in success} == {completed_id, skipped_id}
+    assert {item["id"] for item in success} == {completed_id, skipped_id, audio_id}
     assert [item["id"] for item in failed] == [failed_id]
+    videos = database.recent_downloads(
+        terminal_only=True,
+        statuses=("completed", "skipped"),
+        media_types=("video",),
+    )
+    assert {item["id"] for item in videos} == {completed_id, skipped_id}
     assert database.count_downloads(
         terminal_only=True,
         statuses=("failed",),
     ) == 1
-    assert database.download_traffic_bytes() == 450
+    assert database.download_traffic_bytes() == 475
 
 
 def test_database_backup_preserves_settings_and_channels(tmp_path: Path):

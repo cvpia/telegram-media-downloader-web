@@ -84,7 +84,7 @@
   </div>
 
   <div class="monitor-tab-pane" id="monitor-tab-history" hidden>
-    <div class="panel-heading"><div><h2>下载记录</h2><p class="muted">每页 10 条，可查看图片或播放音视频</p></div><span class="tag" id="history-total">0 条</span></div>
+    <div class="panel-heading"><div><h2>下载记录</h2><p class="muted">每页 10 条，手动刷新以查看最新结果</p></div><div class="panel-heading-actions"><button class="button button-ghost button-small" id="history-refresh" type="button">刷新记录</button><span class="tag" id="history-total">0 条</span></div></div>
     <div class="history-filter-bar" role="tablist" aria-label="下载记录状态">
       <button class="history-filter active" type="button" role="tab" aria-selected="true" data-history-status="all">全部 <span id="history-count-all">0</span></button>
       <button class="history-filter" type="button" role="tab" aria-selected="false" data-history-status="success">成功 <span id="history-count-success">0</span></button>
@@ -264,7 +264,6 @@ let historyPage = 1;
 let historyPages = 1;
 let historyLoading = false;
 let historyStatus = 'all';
-let lastHistoryRefresh = 0;
 
 function mediaActionLabel(mediaType) {
   if (['video', 'video_note', 'animation', 'audio', 'voice'].includes(mediaType)) return '播放';
@@ -275,46 +274,6 @@ function mediaActionLabel(mediaType) {
 function displayFileName(value) {
   const parts = String(value || '').split(/[\\/]/);
   return parts[parts.length - 1] || String(value || '');
-}
-
-let videoThumbnailObserver = null;
-
-function loadVideoThumbnail(video) {
-  if (!video || video.dataset.thumbnailLoaded === 'true') return;
-  video.dataset.thumbnailLoaded = 'true';
-  video.src = video.dataset.thumbnailSrc || '';
-  if (video.src) video.load();
-}
-
-function observeVideoThumbnails(root = document) {
-  const videos = root.querySelectorAll('video[data-lazy-video-thumbnail]:not([data-thumbnail-loaded])');
-  if (!videos.length) return;
-  if (!('IntersectionObserver' in window)) {
-    videos.forEach(loadVideoThumbnail);
-    return;
-  }
-  if (!videoThumbnailObserver) {
-    videoThumbnailObserver = new IntersectionObserver((entries, observer) => {
-      entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
-        observer.unobserve(entry.target);
-        loadVideoThumbnail(entry.target);
-      });
-    }, { rootMargin: '180px 0px', threshold: 0.01 });
-  }
-  videos.forEach((video) => {
-    video.addEventListener('loadedmetadata', () => {
-      const duration = Number(video.duration);
-      if (!Number.isFinite(duration) || duration <= 0) return;
-      try { video.currentTime = Math.min(0.15, duration / 5); } catch (_) {}
-    }, { once: true });
-    video.addEventListener('loadeddata', () => video.closest('.history-thumbnail')?.classList.add('is-loaded'), { once: true });
-    video.addEventListener('error', () => {
-      video.hidden = true;
-      video.closest('.history-thumbnail')?.classList.add('is-fallback');
-    }, { once: true });
-    videoThumbnailObserver.observe(video);
-  });
 }
 
 function renderHistory(data) {
@@ -338,7 +297,7 @@ function renderHistory(data) {
     if (canOpen && isPhoto) {
       mediaPreview = `<button class="history-thumbnail history-photo-thumbnail" type="button" data-preview-image data-media-url="${mediaUrl}" data-media-title="${TMD.escape(fileName)}" aria-label="查看图片：${TMD.escape(fileName)}"><img src="${mediaUrl}" alt="${TMD.escape(fileName)}" loading="lazy" decoding="async">${mediaTypeIconHtml(item.media_type, 'history-type-badge')}</button>`;
     } else if (canOpen && isVideo) {
-      mediaPreview = `<button class="history-thumbnail history-video-thumbnail" type="button" data-play-media data-media-url="${mediaUrl}" data-media-title="${TMD.escape(fileName)}" aria-label="播放视频：${TMD.escape(fileName)}"><video data-lazy-video-thumbnail data-thumbnail-src="${TMD.escape(`${mediaUrl}#t=0.1`)}" preload="none" muted playsinline aria-hidden="true"></video><span class="history-play-badge" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9 7.5v9l7-4.5-7-4.5Z"></path></svg></span>${mediaTypeIconHtml(item.media_type, 'history-type-badge')}</button>`;
+      mediaPreview = `<button class="history-thumbnail history-video-thumbnail" type="button" data-play-media data-media-url="${mediaUrl}" data-media-title="${TMD.escape(fileName)}" aria-label="播放视频：${TMD.escape(fileName)}"><span class="history-video-art" aria-hidden="true"></span><span class="history-play-badge" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9 7.5v9l7-4.5-7-4.5Z"></path></svg></span>${mediaTypeIconHtml(item.media_type, 'history-type-badge')}</button>`;
     }
     const errorHint = item.status === 'failed' && item.error
       ? `<small class="history-error" title="${TMD.escape(item.error)}">${TMD.escape(item.error)}</small>`
@@ -354,7 +313,6 @@ function renderHistory(data) {
     </tr>`;
   }).join('');
   document.getElementById('history-body').innerHTML = rows || '<tr><td colspan="7" class="empty-state">暂无下载记录</td></tr>';
-  observeVideoThumbnails(document.getElementById('history-body'));
   document.getElementById('history-total').textContent = `${data.total || 0} 条`;
   document.getElementById('history-page-info').textContent = `第 ${data.page || 1} / ${data.pages || 1} 页`;
   document.getElementById('history-prev').disabled = Number(data.page) <= 1;
@@ -374,7 +332,6 @@ function renderHistory(data) {
   });
   historyPage = Number(data.page) || 1;
   historyPages = Number(data.pages) || 1;
-  lastHistoryRefresh = Date.now();
 }
 
 async function loadHistory(page = 1) {
@@ -405,6 +362,9 @@ function setMonitorTab(name) {
 
 document.querySelectorAll('[data-monitor-tab]').forEach((button) => {
   button.addEventListener('click', () => setMonitorTab(button.dataset.monitorTab));
+});
+document.getElementById('history-refresh').addEventListener('click', () => {
+  loadHistory(historyPage);
 });
 document.getElementById('history-prev').addEventListener('click', () => {
   if (historyPage > 1) loadHistory(historyPage - 1);
@@ -480,9 +440,6 @@ function renderStatus(data) {
 
   renderActive(active);
   renderSources(chats);
-  if (activeMonitorTab === 'history' && Date.now() - lastHistoryRefresh > 5000) {
-    loadHistory(historyPage);
-  }
 }
 
 document.querySelectorAll('[data-action]').forEach((button) => {

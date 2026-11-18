@@ -30,7 +30,14 @@
       <label><span>API Hash</span><input id="api-hash" type="password" autocomplete="off" placeholder="已配置，留空则不修改"></label>
     </div>
     <label><span>Bot Token（可选）</span><input id="bot-token" type="password" autocomplete="off" placeholder="123456789:AA..."></label>
-    <label><span>代理地址</span><input id="proxy-url" type="text" placeholder="socks5://user:password@127.0.0.1:1080"></label>
+    <label><span>代理地址</span>
+      <div class="proxy-input-row">
+        <input id="proxy-url" type="text" placeholder="socks5://user:password@127.0.0.1:1080" autocomplete="off">
+        <button class="button button-ghost" id="test-proxy" type="button">测试连接</button>
+      </div>
+      <small>测试会显示 Telegram 连通耗时和当前出口 IP；不会保存尚未提交的代理。</small>
+    </label>
+    <p class="form-status" id="proxy-test-status" hidden></p>
   </article>
 
   <article class="panel">
@@ -40,7 +47,7 @@
     <fieldset><legend>目录结构</legend><div class="check-grid" id="folder-part-grid"></div></fieldset>
     <div class="form-grid">
       <label><span>文件名模板</span><input id="filename-template" type="text" required><small>可用占位符：{message_id}、{file_name}、{caption}、{media_type}、{date}。视频有文字时 {file_name} 自动使用消息文字，否则使用原文件名。</small></label>
-      <label><span>最大并发下载数</span><input id="max-concurrent" type="number" min="1" max="10" required><small>保存后立即生效；遇到 Telegram 限流时会自动降到安全速度并逐步恢复</small></label>
+      <label><span>最大并发下载数</span><input id="max-concurrent" type="number" min="1" max="10" required><small>保存后立即生效，同时用于文件下载和分块预取；只有遇到 Telegram 限流或异常时才自动降速</small></label>
     </div>
     <div class="form-grid three">
       <label><span>音频格式</span><input id="formats-audio" type="text" placeholder="all 或 mp3,flac"></label>
@@ -89,6 +96,40 @@ function populate(settings) {
   checkboxGrid(document.getElementById('folder-part-grid'), folderParts, settings.folder_parts);
 }
 populate(initialSettings);
+
+function proxyTestMessage(result) {
+  const mode = result.mode === 'proxy' ? '代理' : '直连';
+  const details = [`${mode}连接正常`, `Telegram ${result.latency_ms} ms`];
+  if (result.ip) details.push(`出口 IP ${result.ip}`);
+  else if (result.ip_error) details.push('公网 IP 暂不可用');
+  return details.join(' · ');
+}
+
+document.getElementById('test-proxy').addEventListener('click', async () => {
+  const button = document.getElementById('test-proxy');
+  const status = document.getElementById('proxy-test-status');
+  const entered = document.getElementById('proxy-url').value.trim();
+  button.disabled = true;
+  status.hidden = false;
+  status.dataset.state = 'loading';
+  status.textContent = '正在测试网络连通性与出口 IP…';
+  try {
+    const proxyUrl = entered || (initialSettings.proxy_configured ? null : '');
+    const result = await TMD.api('/api/settings/proxy/test', {
+      method: 'POST',
+      body: { proxy_url: proxyUrl },
+      timeoutMs: 30000
+    });
+    status.dataset.state = 'success';
+    status.textContent = proxyTestMessage(result);
+    TMD.toast('网络测试通过', 'success');
+  } catch (err) {
+    status.dataset.state = 'error';
+    status.textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 document.getElementById('settings-form').addEventListener('submit', async (event) => {
   event.preventDefault();

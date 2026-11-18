@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}视频首页 · {{ app_name }}{% endblock %}
+{% block content %}
+<section class="library-hero">
+  <div class="library-hero-copy">
+    <div class="eyebrow">VIDEO LIBRARY</div>
+    <h1>已下载视频</h1>
+    <p class="muted">按频道整理本地已完成的视频。播放只读取服务器文件，不再重复从 Telegram 拉取数据。</p>
+    <div class="library-stats">
+      <span><strong>{{ video_total }}</strong> 个视频</span>
+      <span><strong>{{ channel_total }}</strong> 个频道</span>
+      <span class="connection-value {{ 'is-online' if telegram_connected else '' }}">{{ 'Telegram 已连接' if telegram_connected else 'Telegram 未连接' }}</span>
+    </div>
+  </div>
+  <div class="library-hero-actions">
+    <a class="button button-ghost" href="/dashboard">查看下载监控</a>
+    <a class="button button-primary" href="/chats">管理频道</a>
+  </div>
+</section>
+
+{% if groups %}
+<nav class="library-channel-nav" aria-label="视频频道">
+  {% for group in groups %}
+  <a href="#video-channel-{{ loop.index }}"><span>{{ group.chat_title }}</span><small>{{ group.count }}</small></a>
+  {% endfor %}
+</nav>
+
+<div class="video-library">
+  {% for group in groups %}
+  <section class="video-channel-section" id="video-channel-{{ loop.index }}">
+    <header class="video-channel-heading">
+      <div class="video-channel-avatar" aria-hidden="true">{{ group.chat_title[:1] | upper }}</div>
+      <div><h2>{{ group.chat_title }}</h2><p>{{ group.count }} 个已完成视频</p></div>
+      <a class="text-link" href="/dashboard">下载记录</a>
+    </header>
+    <div class="video-card-grid">
+      {% for video in group.videos %}
+      <article class="video-library-card">
+        <button class="video-library-preview" type="button" data-play-media data-media-url="/api/downloads/{{ video.id }}/media" data-media-title="{{ video.file_name }}" aria-label="播放 {{ video.file_name }}">
+          <span class="video-library-orbit" aria-hidden="true"></span>
+          <span class="video-library-format">{{ video.extension }}</span>
+          <span class="video-library-play" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9 7.5v9l7-4.5-7-4.5Z"></path></svg></span>
+          <span class="video-library-type">{{ '视频消息' if video.media_type == 'video_note' else '视频' }}</span>
+        </button>
+        <div class="video-library-meta">
+          <strong title="{{ video.file_name }}">{{ video.title }}</strong>
+          <div><span>{{ video.size_label }}</span><span>{{ video.finished_label or '已完成' }}</span></div>
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+  {% endfor %}
+</div>
+{% else %}
+<section class="panel library-empty">
+  <span class="library-empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="3"></rect><path d="m10 9 5 3-5 3V9Z"></path></svg></span>
+  <h2>还没有已下载的视频</h2>
+  <p class="muted">先从频道添加下载来源，完成下载后视频会自动按频道出现在这里。</p>
+  <div class="button-row"><a class="button button-primary" href="/chats">添加频道</a><a class="button button-ghost" href="/dashboard">开始下载</a></div>
+</section>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>
+document.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-play-media]');
+  if (!button) return;
+  TMD.openVideo(button.dataset.mediaUrl, button.dataset.mediaTitle || '视频播放', '本地视频 · 支持拖动进度');
+});
+</script>
+{% endblock %}

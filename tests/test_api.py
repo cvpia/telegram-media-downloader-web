@@ -55,6 +55,9 @@ def test_public_landing_page_renders_before_setup(client: TestClient):
     dashboard_response = client.get("/dashboard", follow_redirects=False)
     assert dashboard_response.status_code == 303
     assert dashboard_response.headers["location"] == "/setup"
+    home_response = client.get("/home", follow_redirects=False)
+    assert home_response.status_code == 303
+    assert home_response.headers["location"] == "/setup"
 
 
 def test_wiki_page_and_deployment_docs(client: TestClient):
@@ -146,6 +149,15 @@ def test_admin_setup_login_and_logout(client: TestClient):
     )
     assert response.status_code == 200
     assert client.get("/api/settings").status_code == 200
+
+
+def test_default_download_concurrency_is_batch_friendly(client: TestClient):
+    initialize_admin(client)
+
+    settings = client.get("/api/settings")
+
+    assert settings.status_code == 200
+    assert settings.json()["max_concurrent_downloads"] == 3
 
 
 def test_settings_update_encrypts_secrets(client: TestClient, monkeypatch):
@@ -374,6 +386,9 @@ def test_static_assets_and_authenticated_pages_render(client: TestClient):
     settings_page = client.get("/settings")
     assert settings_page.status_code == 200
     assert "系统设置" in settings_page.text
+    assert 'id="test-proxy"' in settings_page.text
+    assert 'id="proxy-test-status"' in settings_page.text
+    assert "出口 IP" in settings_page.text
     assert 'id="download-dir" type="text" required readonly' in settings_page.text
     assert "download_dir: document.getElementById('download-dir').value" not in settings_page.text
     chats_page = client.get("/chats")
@@ -488,10 +503,13 @@ def test_dashboard_monitoring_page_and_edit_wizard(client: TestClient, monkeypat
     assert "data-play-media" in dashboard.text
     assert "data-preview-image" in dashboard.text
     assert "history-thumbnail" in dashboard.text
-    assert "data-lazy-video-thumbnail" in dashboard.text
-    assert "videoThumbnailObserver" in dashboard.text
-    assert "rootMargin: '180px 0px'" in dashboard.text
+    assert "history-video-art" in dashboard.text
+    assert "data-lazy-video-thumbnail" not in dashboard.text
+    assert "videoThumbnailObserver" not in dashboard.text
+    assert 'id="history-refresh"' in dashboard.text
+    assert "Date.now() - lastHistoryRefresh > 5000" not in dashboard.text
     assert "history-type-badge" in dashboard.text
+    assert 'href="/home"' in dashboard.text
     assert "${TMD.escape(item.media_type)}</span>" not in dashboard.text
     assert "displayFileName" in dashboard.text
     assert "等待 Telegram" in dashboard.text
@@ -633,6 +651,42 @@ def test_authenticated_user_can_retest_saved_proxy(client: TestClient, monkeypat
     )
     assert response.status_code == 200, response.text
     assert response.json()["latency_ms"] == 45
+def test_settings_proxy_probe_reports_ip_without_saving(client: TestClient, monkeypatch):
+    token = initialize_admin(client)
+    headers = {"X-CSRF-Token": token}
+    client.put(
+        "/api/settings",
+        json={"proxy_url": "socks5://saved:secret@127.0.0.1:1080"},
+        headers=headers,
+    )
+    saved_proxy = client.app.state.services.settings.get_proxy_url()
+
+    async def fake_probe(proxy_url, target_url):
+        assert proxy_url == "http://127.0.0.1:7890"
+        assert target_url.startswith("https://")
+        return {
+            "ok": True,
+            "latency_ms": 32,
+            "status_code": 200,
+            "mode": "proxy",
+            "ip": "203.0.113.8",
+            "ip_latency_ms": 21,
+            "ip_error": None,
+        }
+
+    monkeypatch.setattr("app.main.test_network_connection", fake_probe)
+    response = client.post(
+        "/api/settings/proxy/test",
+        json={"proxy_url": "http://127.0.0.1:7890"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["ip"] == "203.0.113.8"
+    assert response.json()["proxy_configured"] is True
+    assert client.app.state.services.settings.get_proxy_url() == saved_proxy
+
+
 def test_bulk_chat_creation(client: TestClient):
     token = initialize_admin(client)
     response = client.post(
@@ -821,6 +875,27 @@ def test_media_preview_direct_download_and_history_api(
     assert "content-encoding" not in media.headers
     assert media.content == b"video-one"
     assert media.headers["content-type"].startswith("video/mp4")
+    assert media.headers["accept-ranges"] == "bytes"
+    assert media.headers["cache-control"] == "private, max-age=86400"
+    assert media.headers["content-disposition"].startswith("inline")
+
+    partial_media = client.get(
+        f"/api/downloads/{first_id}/media", headers={"Range": "bytes=0-4"}
+    )
+    assert partial_media.status_code == 206
+    assert partial_media.content == b"video"
+    assert partial_media.headers["content-range"] == "bytes 0-4/9"
+
+    home = client.get("/home")
+    assert home.status_code == 200, home.text
+    assert "已下载视频" in home.text
+    assert "Media Demo" in home.text
+    assert "one.mp4" in home.text
+    assert "two.mp4" in home.text
+    assert "video-library-preview" in home.text
+    assert f"/api/downloads/{first_id}/media" in home.text
+    assert f"/api/downloads/{second_id}/media" in home.text
+    assert "downloading" not in home.text
 
 
 def test_download_record_retry_returns_existing_record(client: TestClient):

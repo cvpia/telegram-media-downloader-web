@@ -110,7 +110,7 @@ class SettingsService:
         return str(self._get("filename_template", DEFAULT_FILENAME_TEMPLATE))
 
     def max_concurrent_downloads(self) -> int:
-        return int(self._get("max_concurrent_downloads", 1))
+        return int(self._get("max_concurrent_downloads", 3))
 
     def public(self) -> dict[str, Any]:
         api_id, api_hash = self.get_loader_credentials()

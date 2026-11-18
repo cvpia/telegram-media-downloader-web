@@ -711,7 +711,7 @@ async def test_failed_download_keeps_partial_for_resume(tmp_path: Path, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_download_requests_one_telegram_chunk_at_a_time(
+async def test_download_prefetches_chunks_up_to_configured_concurrency(
     tmp_path: Path, monkeypatch
 ):
     payload = (
@@ -722,12 +722,21 @@ async def test_download_requests_one_telegram_chunk_at_a_time(
     destination = tmp_path / "video.mp4"
     calls = []
     updates = []
+    active = 0
+    max_active = 0
 
     class FakeClient:
         async def get_file(self, file_id, file_size, offset, limit=0):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
             calls.append((offset, limit))
+            await asyncio.sleep(0.01)
             start = offset * DOWNLOAD_CHUNK_SIZE
-            yield payload[start : start + DOWNLOAD_CHUNK_SIZE]
+            try:
+                yield payload[start : start + DOWNLOAD_CHUNK_SIZE]
+            finally:
+                active -= 1
 
     database = SimpleNamespace(
         create_download=lambda *args: 10,
@@ -754,7 +763,8 @@ async def test_download_requests_one_telegram_chunk_at_a_time(
     )
 
     assert success is True
-    assert calls == [(0, 1), (1, 1), (2, 1)]
+    assert sorted(calls) == [(0, 1), (1, 1), (2, 1)]
+    assert max_active == 3
     assert destination.read_bytes() == payload
     assert any(update[1].get("status") == "completed" for update in updates)
 

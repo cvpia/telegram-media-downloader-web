@@ -9,7 +9,7 @@ from typing import AsyncIterator, Callable
 
 
 MAX_TRANSFER_CONCURRENCY = 10
-MIN_REQUEST_INTERVAL = 0.05
+MIN_REQUEST_INTERVAL = 0.0
 SLOW_REQUEST_SECONDS = 5.0
 RECOVERY_REQUEST_COUNT = 8
 
@@ -21,24 +21,32 @@ def _bounded_concurrency(value: int) -> int:
 class AdaptiveTransferGate:
     """Control GetFile concurrency and back off when Telegram throttles.
 
-    Telegram rate limits media downloads per session. Starting many
-    ``upload.GetFile`` requests at once can make every stream enter FloodWait
-    at the same time. This gate starts conservatively, spaces request starts,
-    immediately falls back to one stream after a slow/throttled request, and
-    only raises concurrency after a run of healthy requests.
+    Telegram rate limits media downloads per session. The gate begins at the
+    user's configured concurrency so Premium accounts are not artificially
+    throttled, then backs off to one stream after a slow or failed request and
+    recovers gradually when requests stay healthy.
     """
 
     def __init__(
         self,
         max_concurrency: int | Callable[[], int],
         *,
-        initial_concurrency: int = 1,
+        initial_concurrency: int | None = None,
         min_request_interval: float = MIN_REQUEST_INTERVAL,
         slow_request_seconds: float = SLOW_REQUEST_SECONDS,
         recovery_request_count: int = RECOVERY_REQUEST_COUNT,
     ) -> None:
         self._max_concurrency = max_concurrency
-        self._limit = _bounded_concurrency(initial_concurrency)
+        configured_limit = (
+            max_concurrency()
+            if callable(max_concurrency)
+            else max_concurrency
+        )
+        self._limit = _bounded_concurrency(
+            configured_limit
+            if initial_concurrency is None
+            else initial_concurrency
+        )
         self._min_request_interval = max(0.0, float(min_request_interval))
         self._slow_request_seconds = max(0.0, float(slow_request_seconds))
         self._recovery_request_count = max(1, int(recovery_request_count))
@@ -51,6 +59,18 @@ class AdaptiveTransferGate:
     @property
     def current_limit(self) -> int:
         return self._limit
+
+    async def set_limit(self, limit: int) -> None:
+        """Apply a new configured ceiling immediately after settings change."""
+
+        async with self._condition:
+            self._limit = min(
+                _bounded_concurrency(limit),
+                self._configured_limit(),
+            )
+            self._healthy_requests = 0
+            self._cooldown_until = 0.0
+            self._condition.notify_all()
 
     def _configured_limit(self) -> int:
         value = (
@@ -109,6 +129,8 @@ class AdaptiveTransferGate:
         failed = False
         try:
             yield
+        except asyncio.CancelledError:
+            raise
         except BaseException:
             failed = True
             raise

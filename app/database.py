@@ -600,6 +600,7 @@ class Database:
         *,
         terminal_only: bool = False,
         statuses: tuple[str, ...] | None = None,
+        media_types: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         values: list[Any] = []
@@ -609,6 +610,10 @@ class Database:
             placeholders = ", ".join("?" for _ in statuses)
             clauses.append(f"status IN ({placeholders})")
             values.extend(statuses)
+        if media_types:
+            placeholders = ", ".join("?" for _ in media_types)
+            clauses.append(f"media_type IN ({placeholders})")
+            values.extend(media_types)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         values.extend((limit, max(0, offset)))
         with self._lock, self._connect() as connection:

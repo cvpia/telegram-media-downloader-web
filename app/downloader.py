@@ -403,6 +403,80 @@ class DownloaderService:
             },
         }
 
+    @staticmethod
+    def _format_size(value: int) -> str:
+        size = max(0, int(value or 0))
+        units = ("B", "KB", "MB", "GB", "TB")
+        index = 0
+        amount = float(size)
+        while amount >= 1024 and index < len(units) - 1:
+            amount /= 1024
+            index += 1
+        if index == 0:
+            return f"{amount:.0f} {units[index]}"
+        return f"{amount:.1f} {units[index]}"
+
+    def downloaded_video_groups(self, limit: int = 500) -> dict[str, Any]:
+        """Return locally available downloaded videos grouped by channel."""
+
+        rows = self.database.recent_downloads(
+            max(1, min(int(limit), 2000)),
+            terminal_only=True,
+            statuses=("completed", "skipped"),
+            media_types=("video", "video_note", "animation"),
+        )
+        root = self.settings.download_dir().resolve()
+        groups: dict[int, dict[str, Any]] = {}
+        total = 0
+        for row in rows:
+            path = Path(str(row.get("file_name", ""))).resolve()
+            try:
+                path.relative_to(root)
+            except ValueError:
+                continue
+            if not path.is_file():
+                continue
+            chat_id = int(row["chat_id"])
+            group = groups.get(chat_id)
+            if group is None:
+                group = {
+                    "chat_id": chat_id,
+                    "chat_title": str(row.get("chat_title") or "未知频道"),
+                    "videos": [],
+                }
+                groups[chat_id] = group
+            media_type = str(row.get("media_type") or "video")
+            finished_at = str(
+                row.get("finished_at") or row.get("started_at") or ""
+            )
+            file_size = int(
+                row.get("downloaded_size")
+                or row.get("total_size")
+                or path.stat().st_size
+            )
+            group["videos"].append(
+                {
+                    "id": int(row["id"]),
+                    "title": path.stem,
+                    "file_name": path.name,
+                    "extension": path.suffix.lstrip(".").upper() or "VIDEO",
+                    "media_type": media_type,
+                    "size": file_size,
+                    "size_label": self._format_size(file_size),
+                    "finished_at": finished_at,
+                    "finished_label": finished_at.replace("T", " ")[:16],
+                }
+            )
+            total += 1
+        grouped = list(groups.values())
+        for group in grouped:
+            group["count"] = len(group["videos"])
+        return {
+            "groups": grouped,
+            "channel_count": len(grouped),
+            "total": total,
+        }
+
     async def start(self) -> dict[str, Any]:
         if self._task and not self._task.done():
             return self.snapshot()
@@ -472,6 +546,7 @@ class DownloaderService:
         )
         if callable(update_transmissions):
             update_transmissions(limit)
+        await self._transfer_gate.set_limit(limit)
         async with self._concurrency_condition:
             self._concurrency_condition.notify_all()
 
@@ -1216,41 +1291,81 @@ class DownloaderService:
                     if not file_id:
                         raise RuntimeError("媒体文件标识缺失，无法下载")
                     decoded_file_id = FileId.decode(str(file_id))
-                    with partial.open("ab") as file:
-                        chunk_index = start_size // DOWNLOAD_CHUNK_SIZE
-                        chunk_total = (
-                            (total_size + DOWNLOAD_CHUNK_SIZE - 1)
-                            // DOWNLOAD_CHUNK_SIZE
-                            if total_size > 0
-                            else None
-                        )
-                        while chunk_total is None or chunk_index < chunk_total:
-                            async with self._transfer_gate.slot():
-                                chunk = await self._read_telegram_chunk(
-                                    client,
-                                    decoded_file_id,
-                                    total_size,
-                                    chunk_index,
+                    chunk_index = start_size // DOWNLOAD_CHUNK_SIZE
+                    chunk_total = (
+                        (total_size + DOWNLOAD_CHUNK_SIZE - 1)
+                        // DOWNLOAD_CHUNK_SIZE
+                        if total_size > 0
+                        else None
+                    )
+                    pending_chunks: dict[int, asyncio.Task[bytes]] = {}
+
+                    async def read_chunk(index: int) -> bytes:
+                        async with self._transfer_gate.slot():
+                            return await self._read_telegram_chunk(
+                                client,
+                                decoded_file_id,
+                                total_size,
+                                index,
+                            )
+
+                    def schedule_chunks(next_index: int) -> int:
+                        window = max(1, self._configured_concurrency_limit())
+                        while (
+                            (chunk_total is None or next_index < chunk_total)
+                            and len(pending_chunks) < window
+                        ):
+                            pending_chunks[next_index] = asyncio.create_task(
+                                read_chunk(next_index),
+                                name=(
+                                    f"get-file-{chat_id}-{message.id}-{next_index}"
+                                ),
+                            )
+                            next_index += 1
+                        return next_index
+
+                    next_chunk_index = chunk_index
+                    try:
+                        with partial.open("ab") as file:
+                            while (
+                                chunk_total is None
+                                or chunk_index < chunk_total
+                            ):
+                                next_chunk_index = schedule_chunks(
+                                    next_chunk_index
                                 )
-                            if not chunk:
-                                raise RuntimeError(
-                                    "Telegram 未返回数据块，可能被限流或网络中断"
+                                chunk = await pending_chunks.pop(chunk_index)
+                                if not chunk:
+                                    raise RuntimeError(
+                                        "Telegram 未返回数据块，可能被限流或网络中断"
+                                    )
+                                if len(chunk) > DOWNLOAD_CHUNK_SIZE:
+                                    raise RuntimeError(
+                                        "Telegram 返回的数据块超过预期大小"
+                                    )
+                                file.write(chunk)
+                                file.flush()
+                                downloaded += len(chunk)
+                                chunk_index += 1
+                                next_chunk_index = max(
+                                    next_chunk_index, chunk_index
                                 )
-                            if len(chunk) > DOWNLOAD_CHUNK_SIZE:
-                                raise RuntimeError(
-                                    "Telegram 返回的数据块超过预期大小"
-                                )
-                            file.write(chunk)
-                            file.flush()
-                            downloaded += len(chunk)
-                            chunk_index += 1
-                            if total_size > 0 and downloaded > total_size:
-                                raise RuntimeError(
-                                    "Telegram 返回的数据超过预期文件大小"
-                                )
-                            update_progress()
-                            if len(chunk) < DOWNLOAD_CHUNK_SIZE:
-                                break
+                                if total_size > 0 and downloaded > total_size:
+                                    raise RuntimeError(
+                                        "Telegram 返回的数据超过预期文件大小"
+                                    )
+                                update_progress()
+                                if len(chunk) < DOWNLOAD_CHUNK_SIZE:
+                                    break
+                    finally:
+                        for task in pending_chunks.values():
+                            if not task.done():
+                                task.cancel()
+                        if pending_chunks:
+                            await asyncio.gather(
+                                *pending_chunks.values(),
+                                return_exceptions=True,
+                            )
 
                     update_progress(force=True)
                     completed_size = file_size(partial)

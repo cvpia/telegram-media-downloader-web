@@ -160,7 +160,9 @@ async function testAndSaveProxy(proxyUrl) {
   try {
     const result = await TMD.api('/api/setup/proxy/test', { method: 'POST', body: { proxy_url: proxyUrl } });
     status.dataset.state = 'success';
-    status.textContent = `网络测试通过，耗时 ${result.latency_ms} ms`;
+    status.textContent = result.ip
+      ? `网络测试通过，耗时 ${result.latency_ms} ms · 出口 IP ${result.ip}`
+      : `网络测试通过，耗时 ${result.latency_ms} ms · 公网 IP 暂不可用`;
     initial.proxy = 'true';
     TMD.toast(result.mode === 'proxy' ? '代理网络测试通过' : '直连网络测试通过', 'success');
     showStep(2);
@@ -320,7 +322,9 @@ document.getElementById('test-saved-network').addEventListener('click', async ()
   try {
     const result = await TMD.api('/api/setup/proxy/test', { method: 'POST', body: { proxy_url: null } });
     status.dataset.state = 'success';
-    status.textContent = `网络连接正常，耗时 ${result.latency_ms} ms`;
+    status.textContent = result.ip
+      ? `网络连接正常，耗时 ${result.latency_ms} ms · 出口 IP ${result.ip}`
+      : `网络连接正常，耗时 ${result.latency_ms} ms · 公网 IP 暂不可用`;
     TMD.toast('网络连接测试通过', 'success');
   } catch (err) {
     status.dataset.state = 'error';

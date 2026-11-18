@@ -358,6 +358,31 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         await services.bot.restart()
         return result
 
+    @app.post(
+        "/api/settings/proxy/test",
+        dependencies=[Depends(require_admin), Depends(csrf_header)],
+    )
+    async def test_settings_proxy(
+        payload: ProxySetupRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        services = service_container(request)
+        proxy_url = (
+            payload.proxy_url
+            if payload.proxy_url is not None
+            else services.settings.get_proxy_url()
+        ).strip()
+        try:
+            if proxy_url:
+                TelegramManager.parse_proxy(proxy_url)
+            result = await test_network_connection(
+                proxy_url,
+                request.app.state.runtime.network_test_url,
+            )
+        except (NetworkTestError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {**result, "proxy_configured": bool(proxy_url)}
+
     @app.get("/api/settings/export.yaml", dependencies=[Depends(require_admin)])
     async def export_settings(request: Request) -> PlainTextResponse:
         content = service_container(request).settings.export_yaml()
@@ -808,7 +833,9 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         return FileResponse(
             path,
             media_type=media_type,
-            headers={"Content-Disposition": "inline"},
+            filename=path.name,
+            content_disposition_type="inline",
+            headers={"Cache-Control": "private, max-age=86400"},
         )
 
     @app.get("/api/downloads/status", dependencies=[Depends(require_admin)])
@@ -876,6 +903,27 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
             request=request,
             name="wiki.html",
             context=page_context(request, page="wiki"),
+        )
+
+    @app.get("/home", response_class=HTMLResponse)
+    async def home_page(request: Request):
+        services = service_container(request)
+        if not services.settings.admin_configured:
+            return RedirectResponse("/setup", status_code=303)
+        if not request.session.get("authenticated"):
+            return RedirectResponse("/login", status_code=303)
+        library = services.downloader.downloaded_video_groups()
+        return templates.TemplateResponse(
+            request=request,
+            name="home.html",
+            context=page_context(
+                request,
+                page="home",
+                groups=library["groups"],
+                video_total=library["total"],
+                channel_total=library["channel_count"],
+                telegram_connected=services.settings.telegram_connected,
+            ),
         )
 
     @app.get("/dashboard", response_class=HTMLResponse)
