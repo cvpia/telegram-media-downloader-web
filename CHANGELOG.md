@@ -4,6 +4,7 @@
 
 - 过滤 Pyrogram 正常自动重连时产生的 `Connecting`、`Connected`、`NetworkTask`、`PingTask` 和 `Session stopped` 等 INFO 日志，避免把底层 TCP 断线后的自愈过程误报为故障。
 - 保留 Pyrogram 的连接警告、传输错误和限流日志，真实网络异常仍可排查。
+- Docker 构建改用 DaoCloud Python 基础镜像与阿里云 PyPI wheel 包，并移除不再需要的 `build-essential` 编译工具层，缩短构建时间并减小镜像体积。
 - Web 端版本同步更新为 3.16.2。
 
 ## 3.16.1

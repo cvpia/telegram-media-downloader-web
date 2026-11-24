@@ -13,12 +13,11 @@ def test_docker_build_uses_domestic_mirrors() -> None:
     dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
     dockerignore = (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8")
 
-    mirror_rewrite = "sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g'"
     assert "ARG PYTHON_IMAGE=docker.m.daocloud.io/library/python:3.12-slim" in dockerfile
     assert "ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/" in dockerfile
     assert "PIP_TRUSTED_HOST=mirrors.aliyun.com" in dockerfile
-    assert mirror_rewrite in dockerfile
-    assert dockerfile.index(mirror_rewrite) < dockerfile.index("&& apt-get update")
+    assert "apt-get" not in dockerfile
+    assert "build-essential" not in dockerfile
     assert ".run" in dockerignore.splitlines()
 
 
