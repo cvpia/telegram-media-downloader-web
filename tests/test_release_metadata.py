@@ -31,3 +31,25 @@ def test_release_version_is_consistent_across_distribution_metadata() -> None:
     assert f"{IMAGE_NAME}:{APP_VERSION}" in readme
     assert f"image: {IMAGE_NAME}:{APP_VERSION}" in compose
     assert f"## {APP_VERSION}" in changelog
+
+
+def test_web_release_assets_use_current_version() -> None:
+    landing_js = (PROJECT_ROOT / "app" / "static" / "landing.js").read_text(
+        encoding="utf-8"
+    )
+    wiki_template = (PROJECT_ROOT / "app" / "templates" / "wiki.html").read_text(
+        encoding="utf-8"
+    )
+    wiki_home = (PROJECT_ROOT / "docs" / "wiki" / "Home.md").read_text(
+        encoding="utf-8"
+    )
+    wiki_deployment = (PROJECT_ROOT / "docs" / "wiki" / "Deployment.md").read_text(
+        encoding="utf-8"
+    )
+
+    image_reference = f"{IMAGE_NAME}:{APP_VERSION}"
+    assert f'|| "{APP_VERSION}"' in landing_js
+    assert image_reference in landing_js
+    assert image_reference in wiki_template
+    assert f"当前版本：{APP_VERSION}" in wiki_home
+    assert image_reference in wiki_deployment

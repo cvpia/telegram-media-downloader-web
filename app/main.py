@@ -40,6 +40,7 @@ from app.bot_service import BotService
 from app.config import PROJECT_ROOT, RuntimeConfig
 from app.database import Database
 from app.downloader import DownloaderService
+from app.logging_config import configure_logging
 from app.network import NetworkTestError, test_network_connection
 from app.schemas import (
     AdminSetupRequest,
@@ -171,10 +172,7 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        )
+        configure_logging()
         database = Database(runtime.database_path)
         if runtime.database_path.exists():
             try:

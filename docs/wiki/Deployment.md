@@ -24,7 +24,7 @@ docker compose ps
 ## 预构建镜像
 
 \`\`\`bash
-docker pull xxoo520zls/telegram-media-downloader-web:3.16.1
+docker pull xxoo520zls/telegram-media-downloader-web:3.16.2
 docker compose up -d
 \`\`\`
 
