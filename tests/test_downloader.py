@@ -596,6 +596,37 @@ def test_build_group_destination_bounds_long_utf8_filename(tmp_path: Path):
     assert len(destination.name.encode("utf-8")) <= 180
 
 
+@pytest.mark.asyncio
+async def test_homepage_thumbnail_backfill_is_non_blocking_and_cached(
+    tmp_path: Path,
+):
+    calls = []
+
+    class FakeTelegram:
+        def get_cached_message_thumbnail_file(self, chat_ref, message_id):
+            return None
+
+        async def get_message_thumbnail_file(self, chat_ref, message_id):
+            calls.append((chat_ref, message_id))
+            return tmp_path / "thumb.jpg", "image/jpeg"
+
+    database = SimpleNamespace(
+        get_chat=lambda chat_id: {"chat_ref": "-100123"},
+    )
+    settings = SimpleNamespace(telegram_connected=True)
+    service = DownloaderService(database, settings, FakeTelegram())
+
+    scheduled = service.schedule_thumbnail_cache(
+        [{"chat_id": 1, "message_id": 22}]
+    )
+    assert scheduled == 1
+    task = service._thumbnail_cache_tasks[("-100123", 22)]
+    await task
+
+    assert calls == [("-100123", 22)]
+    assert service._thumbnail_cache_tasks == {}
+
+
 def test_downloaded_video_library_pages_twenty_and_lists_empty_channels(
     tmp_path: Path,
 ):
@@ -1167,6 +1198,60 @@ async def test_resume_incomplete_downloads_uses_saved_destination(
     assert calls[0] == ("get_messages", "@resume", 99)
     assert calls[1][0] == "download"
     assert calls[1][1]["destination_override"] == destination
+
+
+@pytest.mark.asyncio
+async def test_resume_truncates_legacy_overlong_filename(
+    tmp_path: Path, monkeypatch
+):
+    long_name = "超长频道视频标题" * 50 + ".mp4"
+    stored = tmp_path / "频道" / long_name
+    record = {
+        "id": 10,
+        "message_id": 100,
+        "file_name": str(stored),
+        "attempt_count": 0,
+    }
+    message = SimpleNamespace(id=100)
+    media = SimpleNamespace(file_name=long_name, file_size=10, file_id="file")
+    calls = []
+    updates = []
+
+    class FakeClient:
+        async def get_messages(self, chat_ref, message_ids):
+            return message
+
+    database = SimpleNamespace(
+        resumable_downloads=lambda chat_id: [record],
+        update_download=lambda download_id, **kwargs: updates.append(
+            (download_id, kwargs)
+        ),
+    )
+    settings = SimpleNamespace(download_dir=lambda: tmp_path)
+    service = DownloaderService(database, settings, SimpleNamespace())
+    service.state = "running"
+    monkeypatch.setattr("app.downloader.detect_media", lambda value: ("video", media))
+
+    async def fake_download(**kwargs):
+        calls.append(kwargs)
+        return True
+
+    monkeypatch.setattr(service, "_download_message", fake_download)
+
+    resumed = await service._resume_incomplete_downloads(
+        client=FakeClient(),
+        chat={"id": 1},
+        chat_ref="@resume",
+        chat_title="Resume Demo",
+    )
+
+    destination = calls[0]["destination_override"]
+    assert resumed is True
+    assert destination != stored
+    assert destination.parent == tmp_path / "频道"
+    assert len(destination.name.encode("utf-8")) <= 180
+    assert str(destination).endswith(".mp4")
+    assert updates[0] == (10, {"file_name": str(destination)})
 
 
 @pytest.mark.asyncio

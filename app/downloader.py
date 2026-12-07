@@ -56,6 +56,8 @@ LIBRARY_MAX_RECORDS = 100000
 AUTO_SCAN_INTERVAL_SECONDS = 60.0
 MAX_FOLDER_COMPONENT_BYTES = 120
 MAX_FILENAME_BYTES = 180
+MAX_DESTINATION_PATH_BYTES = 240
+MIN_FILENAME_BYTES = 24
 
 
 class PermanentDownloadError(RuntimeError):
@@ -193,16 +195,44 @@ def sanitize_filename(
 
 def safe_destination(root: Path, parts: list[str], file_name: str) -> Path:
     root = root.resolve()
-    candidate = root.joinpath(
-        *[sanitize_component(part) for part in parts],
-        sanitize_filename(file_name),
+    clean_parts = [sanitize_component(part) for part in parts]
+    directory = root.joinpath(*clean_parts)
+    # Leave room for the complete path and the ".temp" suffix used while
+    # downloading. This keeps native Windows installs below the legacy path
+    # limit even when the download root itself is already deeply nested.
+    path_budget = (
+        MAX_DESTINATION_PATH_BYTES
+        - len(str(directory).encode("utf-8"))
+        - 1
+        - len(".temp")
     )
+    filename_bytes = min(
+        MAX_FILENAME_BYTES,
+        max(MIN_FILENAME_BYTES, path_budget),
+    )
+    candidate = directory / sanitize_filename(file_name, max_bytes=filename_bytes)
     resolved = candidate.resolve()
     try:
         resolved.relative_to(root)
     except ValueError as exc:
         raise ValueError("目标路径越界") from exc
     return resolved
+
+
+def normalize_destination_path(root: Path, stored_path: str | Path) -> Path:
+    """Resolve a persisted download path and re-apply current filename limits."""
+
+    root = root.resolve()
+    stored = Path(str(stored_path))
+    absolute = stored if stored.is_absolute() else root / stored
+    try:
+        relative = absolute.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("下载记录路径不在当前下载目录内，无法继续") from exc
+    parts = list(relative.parts)
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("下载记录路径无效，无法继续")
+    return safe_destination(root, parts[:-1], parts[-1])
 
 
 def partial_download_path(destination: Path) -> Path:
@@ -303,6 +333,7 @@ class DownloaderService:
         self._concurrency_condition = asyncio.Condition()
         self._download_slots_in_use = 0
         self._direct_tasks: set[asyncio.Task[None]] = set()
+        self._thumbnail_cache_tasks: dict[tuple[str, int], asyncio.Task[None]] = {}
         self._consecutive_terminal_failures = 0
         self._resource_cache: dict[str, Any] | None = None
         self._resource_cache_at = 0.0
@@ -673,6 +704,7 @@ class DownloaderService:
                 "id": int(row["id"]),
                 "chat_id": chat_id_value,
                 "chat_title": group["chat_title"],
+                "message_id": int(row["message_id"]),
                 "title": path.stem,
                 "file_name": path.name,
                 "extension": path.suffix.lstrip(".").upper() or "VIDEO",
@@ -681,7 +713,7 @@ class DownloaderService:
                 "size_label": self._format_size(file_size),
                 "finished_at": finished_at,
                 "finished_label": finished_at.replace("T", " ")[:16],
-                "thumbnail_url": f"/api/downloads/{int(row['id'])}/thumbnail",
+                "thumbnail_url": f"/api/downloads/{int(row['id'])}/thumbnail?cached=1",
             }
             group["videos"].append(video)
             group["latest_at"] = max(str(group["latest_at"]), finished_at)
@@ -817,6 +849,13 @@ class DownloaderService:
         return self.snapshot()
 
     async def close(self) -> None:
+        for task in list(self._thumbnail_cache_tasks.values()):
+            task.cancel()
+        if self._thumbnail_cache_tasks:
+            await asyncio.gather(
+                *self._thumbnail_cache_tasks.values(),
+                return_exceptions=True,
+            )
         for task in list(self._direct_tasks):
             task.cancel()
         if self._direct_tasks:
@@ -1158,10 +1197,12 @@ class DownloaderService:
             for record in records[offset : offset + DOWNLOAD_BATCH_SIZE]:
                 await self._wait_if_paused()
                 record_id = int(record["id"])
-                destination = Path(str(record.get("file_name", ""))).resolve()
                 try:
-                    destination.relative_to(root)
-                except ValueError:
+                    destination = normalize_destination_path(
+                        root,
+                        record.get("file_name", ""),
+                    )
+                except (OSError, ValueError):
                     self.database.update_download(
                         record_id,
                         status="failed",
@@ -1169,6 +1210,11 @@ class DownloaderService:
                         error_code="InvalidDownloadPath",
                     )
                     continue
+                if str(destination) != str(record.get("file_name", "")):
+                    self.database.update_download(
+                        record_id,
+                        file_name=str(destination),
+                    )
 
                 try:
                     message = await client.get_messages(
@@ -1429,6 +1475,90 @@ class DownloaderService:
                 f"{TELEGRAM_TRANSFER_STALL_TIMEOUT:g} 秒未返回媒体数据，"
                 "已停止本次下载；临时文件已保留，可稍后继续"
             ) from exc
+
+    def schedule_thumbnail_cache(self, videos: list[dict[str, Any]]) -> int:
+        """Warm missing homepage thumbnails without blocking page rendering."""
+
+        if not videos or self.telegram is None:
+            return 0
+        if not bool(getattr(self.settings, "telegram_connected", False)):
+            return 0
+        get_chat = getattr(self.database, "get_chat", None)
+        if not callable(get_chat):
+            return 0
+        get_cached = getattr(
+            self.telegram, "get_cached_message_thumbnail_file", None
+        )
+        cache_thumbnail = getattr(
+            self.telegram, "get_message_thumbnail_file", None
+        )
+        if not callable(cache_thumbnail):
+            return 0
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return 0
+
+        scheduled = 0
+        for video in videos:
+            try:
+                chat_id = int(video.get("chat_id") or 0)
+                message_id = int(video.get("message_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not chat_id or not message_id:
+                continue
+            chat = get_chat(chat_id)
+            chat_ref = str((chat or {}).get("chat_ref") or "").strip()
+            if not chat_ref:
+                continue
+            key = (chat_ref, message_id)
+            active = self._thumbnail_cache_tasks.get(key)
+            if active is not None and not active.done():
+                continue
+            if callable(get_cached):
+                try:
+                    if get_cached(chat_ref, message_id) is not None:
+                        continue
+                except Exception:
+                    logger.debug(
+                        "Unable to inspect cached thumbnail for message %s",
+                        message_id,
+                        exc_info=True,
+                    )
+            task = loop.create_task(
+                self._warm_message_thumbnail(chat_ref, message_id, key),
+                name=f"thumbnail-cache-{message_id}",
+            )
+            self._thumbnail_cache_tasks[key] = task
+            scheduled += 1
+        return scheduled
+
+    async def _warm_message_thumbnail(
+        self,
+        chat_ref: str,
+        message_id: int,
+        key: tuple[str, int],
+    ) -> None:
+        try:
+            cache_thumbnail = getattr(
+                self.telegram, "get_message_thumbnail_file", None
+            )
+            if callable(cache_thumbnail):
+                await asyncio.wait_for(
+                    cache_thumbnail(chat_ref, message_id),
+                    timeout=20.0,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.info(
+                "Unable to backfill thumbnail for message %s",
+                message_id,
+                exc_info=True,
+            )
+        finally:
+            self._thumbnail_cache_tasks.pop(key, None)
 
     async def _cache_message_thumbnail(
         self,

@@ -4,7 +4,7 @@
 
 - 官方仓库：https://github.com/cvpia/telegram-media-downloader-web
 - 站内文档：\`/wiki\`
-- 当前版本：3.17.0
+- 当前版本：3.18.0
 
 ## 文档导航
 
@@ -17,4 +17,4 @@
 1. 安装 Docker Engine 24+ 与 Compose v2。
 2. 克隆官方仓库。
 3. 执行 \`docker compose up -d --build\`。
-4. 打开 \`http://服务器IP:8000/dashboard\` 完成浏览器配置。
+4. 打开 `http://服务器IP:8000/`，页面会进入视频首页并引导完成浏览器配置。

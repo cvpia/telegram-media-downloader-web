@@ -18,14 +18,22 @@ docker compose ps
 
 访问：
 
-- 官网：\`http://服务器IP:8000/\`
-- 管理后台：\`http://服务器IP:8000/dashboard\`
+- 视频首页：`http://服务器IP:8000/`
+- 下载监控：`http://服务器IP:8000/dashboard`
 
 ## 预构建镜像
 
 \`\`\`bash
-docker pull xxoo520zls/telegram-media-downloader-web:3.17.0
+docker pull xxoo520zls/telegram-media-downloader-web:3.18.0
 docker compose up -d
+\`\`\`
+
+国内网络可使用 DaoCloud 加速源拉取同一个镜像：
+
+\`\`\`bash
+docker pull docker.m.daocloud.io/xxoo520zls/telegram-media-downloader-web:3.18.0
+docker tag docker.m.daocloud.io/xxoo520zls/telegram-media-downloader-web:3.18.0 \
+  xxoo520zls/telegram-media-downloader-web:3.18.0
 \`\`\`
 
 ## Python 原生运行

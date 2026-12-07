@@ -40,50 +40,17 @@ def test_web_ui_starts_while_telegram_startup_is_blocked(tmp_path: Path, monkeyp
         assert application.state.bot_start_task.done() is False
 
 
-def test_public_landing_page_renders_before_setup(client: TestClient):
-    response = client.get("/", follow_redirects=False)
-    assert response.status_code == 200, response.text
-    assert f'name="app-version" content="{APP_VERSION}"' in response.text
-    assert f"/static/landing.css?v={APP_VERSION}" in response.text
-    assert f"/static/landing.js?v={APP_VERSION}" in response.text
-    assert 'https://registry.npmmirror.com/react/18.3.1/' in response.text
-    assert 'https://registry.npmmirror.com/three/0.160.0/' in response.text
-    assert 'https://registry.npmmirror.com/gsap/3.12.5/' in response.text
-    assert 'https://registry.npmmirror.com/framer-motion/6.5.1/' in response.text
-    assert 'id="root"' in response.text
-    assert "把 Telegram" in response.text
-    assert "TeleVault" in response.text
+def test_index_redirects_to_home_and_setup(client: TestClient):
+    index_response = client.get("/", follow_redirects=False)
+    assert index_response.status_code == 303
+    assert index_response.headers["location"] == "/home"
 
-    css_response = client.get(f"/static/landing.css?v={APP_VERSION}")
-    assert css_response.status_code == 200
-    assert css_response.headers["cache-control"] == "public, max-age=31536000, immutable"
-    assert "hero-canvas" in css_response.text
-    assert "@media (max-width: 620px)" in css_response.text
-    assert "width: 16px;" in css_response.text
-
-    js_response = client.get(f"/static/landing.js?v={APP_VERSION}")
-    assert js_response.status_code == 200
-    assert "new THREE.WebGLRenderer" in js_response.text
-    assert "targetFps" in js_response.text
-    assert "IntersectionObserver" in js_response.text
-    assert "window.gsap" in js_response.text
-    assert "window.Motion" in js_response.text
-    assert "screenshot-grid" in js_response.text
-    assert "appVersion" in js_response.text
-    assert "deploy-section" in js_response.text
-    assert "copy-button" in js_response.text
-    assert "https://github.com/cvpia/telegram-media-downloader-web" in js_response.text
-    assert "deploy-section" in js_response.text
-    assert "copy-button" in js_response.text
-    assert "https://github.com/cvpia/telegram-media-downloader-web" in js_response.text
-    assert client.get("/static/landing/monitor.png").status_code == 200
     dashboard_response = client.get("/dashboard", follow_redirects=False)
     assert dashboard_response.status_code == 303
     assert dashboard_response.headers["location"] == "/setup"
     home_response = client.get("/home", follow_redirects=False)
     assert home_response.status_code == 303
     assert home_response.headers["location"] == "/setup"
-
 
 def test_wiki_page_and_deployment_docs(client: TestClient):
     response = client.get("/wiki", follow_redirects=False)
@@ -921,7 +888,9 @@ def test_media_preview_direct_download_and_history_api(
     assert "video-library-preview" in home.text
     assert f"/api/downloads/{first_id}/media" in home.text
     assert f"/api/downloads/{second_id}/media" in home.text
-    assert f"/api/downloads/{first_id}/thumbnail" in home.text
+    assert f"/api/downloads/{first_id}/thumbnail?cached=1" in home.text
+    assert "thumbnailRetryDelays" in home.text
+    assert "_thumbnail_retry" in home.text
     assert 'id="library-page-jump"' in home.text
     assert "downloading" not in home.text
 
@@ -932,10 +901,16 @@ def test_media_preview_direct_download_and_history_api(
     )
     cache_dir.mkdir(parents=True, exist_ok=True)
     (cache_dir / "1-cached.jpg").write_bytes(b"cached-thumb")
-    thumbnail = client.get(f"/api/downloads/{first_id}/thumbnail")
+    thumbnail = client.get(f"/api/downloads/{first_id}/thumbnail?cached=1")
     assert thumbnail.status_code == 200, thumbnail.text
     assert thumbnail.content == b"cached-thumb"
-    assert thumbnail.headers["cache-control"] == "private, max-age=86400"
+    assert thumbnail.headers["cache-control"] == "private, max-age=604800, immutable"
+
+    missing_thumbnail = client.get(
+        f"/api/downloads/{second_id}/thumbnail?cached=1"
+    )
+    assert missing_thumbnail.status_code == 404
+    assert "缩略图尚未缓存" in missing_thumbnail.text
 
 
 def test_home_library_paginates_twenty_and_lists_every_channel(client: TestClient):

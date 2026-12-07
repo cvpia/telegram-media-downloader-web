@@ -47,8 +47,14 @@ def test_web_release_assets_use_current_version() -> None:
     )
 
     image_reference = f"{IMAGE_NAME}:{APP_VERSION}"
+    accelerated_reference = f"docker.m.daocloud.io/{image_reference}"
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     assert f'|| "{APP_VERSION}"' in landing_js
     assert image_reference in landing_js
+    assert accelerated_reference in landing_js
     assert image_reference in wiki_template
+    assert accelerated_reference in wiki_template
     assert f"当前版本：{APP_VERSION}" in wiki_home
     assert image_reference in wiki_deployment
+    assert accelerated_reference in wiki_deployment
+    assert accelerated_reference in readme

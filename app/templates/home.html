@@ -90,8 +90,23 @@
 {% endblock %}
 {% block scripts %}
 <script>
+const thumbnailRetryDelays = [3000, 8000, 20000];
 document.querySelectorAll('[data-video-thumbnail]').forEach((image) => {
-  image.addEventListener('error', () => image.remove(), { once: true });
+  let retryCount = 0;
+  image.addEventListener('load', () => { image.hidden = false; });
+  image.addEventListener('error', () => {
+    if (retryCount >= thumbnailRetryDelays.length || !image.isConnected) {
+      image.hidden = true;
+      return;
+    }
+    const delay = thumbnailRetryDelays[retryCount++];
+    window.setTimeout(() => {
+      if (!image.isConnected) return;
+      const url = new URL(image.src, window.location.href);
+      url.searchParams.set('_thumbnail_retry', String(Date.now()));
+      image.src = url.toString();
+    }, delay);
+  });
 });
 document.addEventListener('click', (event) => {
   const button = event.target.closest('[data-play-media]');

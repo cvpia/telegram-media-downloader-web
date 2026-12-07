@@ -852,7 +852,11 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         "/api/downloads/{download_id}/thumbnail",
         dependencies=[Depends(require_admin)],
     )
-    async def download_thumbnail(download_id: int, request: Request) -> FileResponse:
+    async def download_thumbnail(
+        download_id: int,
+        request: Request,
+        cached: bool = False,
+    ) -> FileResponse:
         services = service_container(request)
         record = services.database.get_download(download_id)
         if record is None:
@@ -861,16 +865,24 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         if chat is None or not chat.get("chat_ref"):
             raise HTTPException(status_code=404, detail="频道信息不存在")
 
-        cached = services.telegram.get_cached_message_thumbnail_file(
+        cache_headers = {
+            "Cache-Control": "private, max-age=604800, immutable",
+        }
+        cached_path = services.telegram.get_cached_message_thumbnail_file(
             str(chat["chat_ref"]),
             int(record["message_id"]),
         )
-        if cached is not None:
+        if cached_path is not None:
             return FileResponse(
-                cached,
+                cached_path,
                 media_type="image/jpeg",
-                headers={"Cache-Control": "private, max-age=86400"},
+                headers=cache_headers,
             )
+        # Homepage cards request cached-only thumbnails so a cold Telegram
+        # connection cannot hold browser connections open. The page schedules
+        # a bounded background backfill and retries the image shortly after.
+        if cached:
+            raise HTTPException(status_code=404, detail="缩略图尚未缓存")
         if (
             not services.settings.telegram_connected
             or not services.telegram.is_network_connected()
@@ -889,7 +901,7 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         return FileResponse(
             path,
             media_type=media_type,
-            headers={"Cache-Control": "private, max-age=86400"},
+            headers=cache_headers,
         )
 
     @app.get("/api/downloads/status", dependencies=[Depends(require_admin)])
@@ -943,13 +955,9 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @app.get("/", response_class=HTMLResponse)
-    async def landing_page(request: Request):
-        return templates.TemplateResponse(
-            request=request,
-            name="landing.html",
-            context=page_context(request, page="landing"),
-        )
+    @app.get("/", include_in_schema=False)
+    async def index_page(request: Request):
+        return RedirectResponse("/home", status_code=303)
 
     @app.get("/wiki", response_class=HTMLResponse)
     async def wiki_page(request: Request):
@@ -980,6 +988,7 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
             page_size=20,
             chat_id=selected_channel_id,
         )
+        services.downloader.schedule_thumbnail_cache(library["videos"])
         return templates.TemplateResponse(
             request=request,
             name="home.html",
