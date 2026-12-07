@@ -29,6 +29,8 @@ from app.settings_service import SettingsService
 
 logger = logging.getLogger(__name__)
 TELEGRAM_STREAM_CHUNK_SIZE = 1024 * 1024
+TELEGRAM_CONNECT_TIMEOUT_SECONDS = 20.0
+TELEGRAM_CONNECTION_COOLDOWN_SECONDS = 30.0
 
 
 @dataclass
@@ -56,6 +58,8 @@ class TelegramManager:
         ] = {}
         self._recent_message_cache_ttl = 30.0
         self._older_message_cache_ttl = 300.0
+        self._connection_retry_at = 0.0
+        self._connection_error = ""
 
     @property
     def session_path(self) -> Path:
@@ -285,20 +289,51 @@ class TelegramManager:
         async with self._lock:
             if self._client is not None and self._client.is_connected:
                 return self._client
+            if time.monotonic() < self._connection_retry_at:
+                raise ConnectionError(
+                    self._connection_error
+                    or "Telegram 网络暂时不可用，请稍后重试"
+                )
             api_id, api_hash = self.settings.get_loader_credentials()
             if not api_id or not api_hash:
                 raise ValueError("Telegram API 凭据尚未配置")
             if not self.session_path.exists():
                 raise ValueError("Telegram 尚未登录，请先完成登录向导")
             client = self._new_client("downloader", api_id, api_hash)
-            await client.connect()
             try:
-                await client.get_me()
-            except Exception:
-                await client.disconnect()
-                raise ValueError("Telegram 会话已失效，请重新登录")
+                await asyncio.wait_for(
+                    client.connect(),
+                    timeout=TELEGRAM_CONNECT_TIMEOUT_SECONDS,
+                )
+                await asyncio.wait_for(
+                    client.get_me(),
+                    timeout=TELEGRAM_CONNECT_TIMEOUT_SECONDS,
+                )
+            except (TimeoutError, OSError, ConnectionError) as exc:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                self._connection_error = (
+                    "无法连接 Telegram，请检查网络或代理后再试"
+                )
+                self._connection_retry_at = (
+                    time.monotonic() + TELEGRAM_CONNECTION_COOLDOWN_SECONDS
+                )
+                raise ConnectionError(self._connection_error) from exc
+            except Exception as exc:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                raise ValueError("Telegram 会话已失效，请重新登录") from exc
             self._client = client
+            self._connection_retry_at = 0.0
+            self._connection_error = ""
             return client
+
+    def is_network_connected(self) -> bool:
+        return bool(self._client is not None and self._client.is_connected)
 
     @staticmethod
     def _dialog_info(peer: Any, users: dict, chats: dict) -> dict[str, Any] | None:
@@ -662,17 +697,68 @@ class TelegramManager:
     async def get_message_thumbnail_file(
         self, dialog_id: str, message_id: int
     ) -> tuple[Path, str]:
+        cached = self.get_cached_message_thumbnail_file(dialog_id, message_id)
+        if cached is not None:
+            return cached, "image/jpeg"
         client = await self.get_client()
         message = await self._get_message_object(client, dialog_id, message_id)
-        thumbnail = self._message_thumbnail(message)
-        if thumbnail is None:
+        target = await self.cache_message_thumbnail(
+            dialog_id,
+            message,
+            client=client,
+        )
+        if target is None:
             raise ValueError("该消息没有可用缩略图")
+        return target, "image/jpeg"
 
-        cache_dir = (
-            self.session_dir
+    @staticmethod
+    def _thumbnail_cache_directory(session_dir: Path, dialog_id: str) -> Path:
+        return (
+            session_dir
             / "thumbnail_cache"
             / re.sub(r"[^0-9A-Za-z_.-]", "_", str(dialog_id))
         )
+
+    def get_cached_message_thumbnail_file(
+        self, dialog_id: str, message_id: int
+    ) -> Path | None:
+        """Return an existing local thumbnail without requiring Telegram access."""
+
+        cache_dir = self._thumbnail_cache_directory(self.session_dir, dialog_id)
+        if not cache_dir.is_dir():
+            return None
+        try:
+            matches = sorted(
+                cache_dir.glob(f"{int(message_id)}-*.jpg"),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return None
+        return next((path for path in matches if path.is_file()), None)
+
+    async def cache_message_thumbnail(
+        self,
+        dialog_id: str,
+        message: Any,
+        *,
+        client: Client | None = None,
+    ) -> Path | None:
+        """Persist the largest Telegram thumbnail for offline library cards."""
+
+        message_id = int(getattr(message, "id", 0) or 0)
+        if not message_id:
+            return None
+        cached = self.get_cached_message_thumbnail_file(dialog_id, message_id)
+        if cached is not None:
+            return cached
+        thumbnail = self._message_thumbnail(message)
+        if thumbnail is None:
+            return None
+        if client is None:
+            client = await self.get_client()
+
+        cache_dir = self._thumbnail_cache_directory(self.session_dir, dialog_id)
         cache_dir.mkdir(parents=True, exist_ok=True)
         unique_id = re.sub(
             r"[^0-9A-Za-z_.-]",
@@ -691,7 +777,7 @@ class TelegramManager:
                 if downloaded is None or not temporary.exists():
                     raise RuntimeError("Telegram 缩略图缓存下载失败")
                 temporary.replace(target)
-        return target, "image/jpeg"
+        return target
 
     async def get_message_media_stream(
         self, dialog_id: str, message_id: int

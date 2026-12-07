@@ -504,6 +504,28 @@ async def test_get_message_thumbnail_file_uses_largest_thumbnail(tmp_path, monke
 
 
 @pytest.mark.asyncio
+async def test_get_message_thumbnail_file_uses_cache_without_network(
+    tmp_path, monkeypatch
+):
+    manager = TelegramManager(settings=None, session_dir=tmp_path)
+    cache_dir = tmp_path / "thumbnail_cache" / "-100123"
+    cache_dir.mkdir(parents=True)
+    cached = cache_dir / "22-cached.jpg"
+    cached.write_bytes(b"cached-thumbnail")
+
+    async def fail_get_client():
+        raise AssertionError("cached thumbnail must not require Telegram")
+
+    monkeypatch.setattr(manager, "get_client", fail_get_client)
+
+    path, media_type = await manager.get_message_thumbnail_file("-100123", 22)
+
+    assert path == cached
+    assert path.read_bytes() == b"cached-thumbnail"
+    assert media_type == "image/jpeg"
+
+
+@pytest.mark.asyncio
 async def test_get_message_media_file_caches_video(tmp_path, monkeypatch):
     manager = TelegramManager(settings=None, session_dir=tmp_path)
     media = SimpleNamespace(file_name="clip.mp4", mime_type="video/mp4")

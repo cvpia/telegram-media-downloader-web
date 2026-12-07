@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from app.bot_service import BotService
+from app.config import RuntimeConfig
+from app.main import create_app
 from app.version import APP_VERSION
 from tests.conftest import get_csrf, initialize_admin
 
@@ -13,6 +17,27 @@ def test_health_and_version(client: TestClient):
     payload = client.get("/api/version").json()
     assert payload["version"] == APP_VERSION
     assert payload["name"] == "Telegram Media Downloader"
+
+
+def test_web_ui_starts_while_telegram_startup_is_blocked(tmp_path: Path, monkeypatch):
+    async def blocked_start(self):
+        await asyncio.Event().wait()
+        return {}
+
+    monkeypatch.setattr(BotService, "start", blocked_start)
+    application = create_app(
+        RuntimeConfig(
+            data_dir=tmp_path / "offline-data",
+            download_dir=tmp_path / "offline-downloads",
+            csrf_enabled=True,
+            start_downloader=True,
+        )
+    )
+
+    with TestClient(application) as test_client:
+        response = test_client.get("/health")
+        assert response.status_code == 200
+        assert application.state.bot_start_task.done() is False
 
 
 def test_public_landing_page_renders_before_setup(client: TestClient):
@@ -896,7 +921,59 @@ def test_media_preview_direct_download_and_history_api(
     assert "video-library-preview" in home.text
     assert f"/api/downloads/{first_id}/media" in home.text
     assert f"/api/downloads/{second_id}/media" in home.text
+    assert f"/api/downloads/{first_id}/thumbnail" in home.text
+    assert 'id="library-page-jump"' in home.text
     assert "downloading" not in home.text
+
+    cache_dir = (
+        services.telegram.session_dir
+        / "thumbnail_cache"
+        / "_media_demo"
+    )
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "1-cached.jpg").write_bytes(b"cached-thumb")
+    thumbnail = client.get(f"/api/downloads/{first_id}/thumbnail")
+    assert thumbnail.status_code == 200, thumbnail.text
+    assert thumbnail.content == b"cached-thumb"
+    assert thumbnail.headers["cache-control"] == "private, max-age=86400"
+
+
+def test_home_library_paginates_twenty_and_lists_every_channel(client: TestClient):
+    initialize_admin(client)
+    services = client.app.state.services
+    first_chat = services.database.upsert_chat("@library_first", "Library First")
+    services.database.upsert_chat("@library_second", "Library Second")
+    services.database.upsert_chat("@library_empty", "Library Empty")
+    directory = services.settings.download_dir() / "Library First"
+    directory.mkdir(parents=True, exist_ok=True)
+
+    for index in range(25):
+        path = directory / f"episode-{index:02d}.mp4"
+        path.write_bytes(b"video")
+        record_id = services.database.create_download(
+            first_chat["id"],
+            "Library First",
+            index + 1,
+            str(path),
+            "video",
+            5,
+        )
+        services.database.update_download(record_id, status="completed", downloaded_size=5)
+
+    first_page = client.get("/home?page=1")
+    second_page = client.get("/home?page=2")
+
+    assert first_page.status_code == 200, first_page.text
+    assert second_page.status_code == 200, second_page.text
+    assert "Library First" in first_page.text
+    assert "Library Second" in first_page.text
+    assert "Library Empty" in first_page.text
+    assert "每页 20 个" in first_page.text
+    assert "第 1 / 2 页" in first_page.text
+    assert 'id="library-page-jump"' in first_page.text
+    assert first_page.text.count("class=\"video-library-card\"") == 20
+    assert second_page.text.count("class=\"video-library-card\"") == 5
+    assert "第 2 / 2 页" in second_page.text
 
 
 def test_download_record_retry_returns_existing_record(client: TestClient):

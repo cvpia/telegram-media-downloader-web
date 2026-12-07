@@ -51,6 +51,11 @@ DOWNLOAD_PROGRESS_PERSIST_SECONDS = 2.0
 RESOURCE_SNAPSHOT_TTL_SECONDS = 5.0
 AUTO_RETRY_FAILED_LIMIT = 500
 CONTENT_HASH_CHUNK_SIZE = 1024 * 1024
+LIBRARY_PAGE_SIZE = 20
+LIBRARY_MAX_RECORDS = 100000
+AUTO_SCAN_INTERVAL_SECONDS = 60.0
+MAX_FOLDER_COMPONENT_BYTES = 120
+MAX_FILENAME_BYTES = 180
 
 
 class PermanentDownloadError(RuntimeError):
@@ -68,7 +73,7 @@ def detect_media(message: Any) -> tuple[str, Any] | None:
 def media_extension(media_type: str, media: Any, file_name: str | None) -> str:
     if file_name:
         suffix = Path(file_name).suffix
-        if suffix:
+        if suffix and re.fullmatch(r"\.[A-Za-z0-9]{1,12}", suffix):
             return suffix.lower()
     mime_type = str(getattr(media, "mime_type", "") or "").lower()
     if mime_type in EXTENSION_OVERRIDES:
@@ -136,17 +141,62 @@ def format_is_allowed(
     return "all" in allowed or extension.lower().lstrip(".") in allowed
 
 
-def sanitize_component(value: str, fallback: str = "untitled") -> str:
+def _truncate_utf8(value: str, max_bytes: int) -> str:
+    """Trim text without splitting a UTF-8 character or exceeding a byte limit."""
+
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    return encoded[: max(0, max_bytes)].decode("utf-8", errors="ignore").rstrip(" .")
+
+
+def sanitize_component(
+    value: str,
+    fallback: str = "untitled",
+    *,
+    max_bytes: int = MAX_FOLDER_COMPONENT_BYTES,
+) -> str:
     value = INVALID_PATH_CHARS.sub("_", value).strip().strip(".")
     value = re.sub(r"\s+", " ", value)
     if not value:
         value = fallback
-    return value[:180]
+    return _truncate_utf8(value, max(1, int(max_bytes))) or fallback
+
+
+def sanitize_filename(
+    value: str,
+    fallback: str = "untitled",
+    *,
+    max_bytes: int = MAX_FILENAME_BYTES,
+) -> str:
+    """Return a file name bounded in UTF-8 bytes while preserving its extension."""
+
+    value = INVALID_PATH_CHARS.sub("_", value).strip().strip(".")
+    value = re.sub(r"\s+", " ", value)
+    suffix = Path(value).suffix
+    if not re.fullmatch(r"\.[A-Za-z0-9]{1,12}", suffix or ""):
+        suffix = ""
+    stem = value[: -len(suffix)] if suffix else value
+    stem = stem.strip().strip(".")
+    suffix_bytes = len(suffix.encode("utf-8"))
+    if max_bytes <= suffix_bytes + 1:
+        suffix = ""
+        suffix_bytes = 0
+    clean_stem = _truncate_utf8(stem, max(1, max_bytes - suffix_bytes))
+    if not clean_stem:
+        clean_stem = sanitize_component(
+            fallback,
+            max_bytes=max(1, max_bytes - suffix_bytes),
+        )
+    return f"{clean_stem}{suffix}"
 
 
 def safe_destination(root: Path, parts: list[str], file_name: str) -> Path:
     root = root.resolve()
-    candidate = root.joinpath(*[sanitize_component(part) for part in parts], file_name)
+    candidate = root.joinpath(
+        *[sanitize_component(part) for part in parts],
+        sanitize_filename(file_name),
+    )
     resolved = candidate.resolve()
     try:
         resolved.relative_to(root)
@@ -212,7 +262,11 @@ def build_destination(
         media_type=media_type,
         date=message_date.strftime("%Y%m%d_%H%M%S"),
     )
-    rendered = sanitize_component(rendered, fallback=f"{message.id}")
+    rendered = sanitize_component(
+        rendered,
+        fallback=f"{message.id}",
+        max_bytes=MAX_FILENAME_BYTES - len(extension.encode("utf-8")),
+    )
     return safe_destination(root, parts, f"{rendered}{extension}")
 
 
@@ -225,9 +279,7 @@ def build_group_destination(
 ) -> Path:
     extension = media_extension(media_type, message, file_name)
     stem = media_name_stem(media_type, message, file_name)
-    clean_name = sanitize_component(
-        f"{stem}{extension}", fallback=f"{getattr(message, 'id', 'file')}{extension}"
-    )
+    clean_name = f"{stem}{extension}"
     return safe_destination(root, [chat_title or "unknown_chat"], clean_name)
 
 
@@ -244,6 +296,7 @@ class DownloaderService:
         self.state = "stopped"
         self.last_error: str | None = None
         self.current_chat: str | None = None
+        self.next_scan_at: float | None = None
         self._task: asyncio.Task[None] | None = None
         self._active: dict[int, dict[str, Any]] = {}
         self._active_lock = asyncio.Lock()
@@ -355,6 +408,8 @@ class DownloaderService:
             "state": self.state,
             "current_chat": self.current_chat,
             "last_error": self.last_error,
+            "next_scan_at": self.next_scan_at,
+            "auto_scan_interval": AUTO_SCAN_INTERVAL_SECONDS,
             "active": active,
             "chats": chats,
             "summary": {
@@ -568,60 +623,140 @@ class DownloaderService:
             return f"{amount:.0f} {units[index]}"
         return f"{amount:.1f} {units[index]}"
 
-    def downloaded_video_groups(self, limit: int = 500) -> dict[str, Any]:
-        """Return locally available downloaded videos grouped by channel."""
+    def downloaded_video_library(
+        self,
+        page: int = 1,
+        page_size: int = LIBRARY_PAGE_SIZE,
+        chat_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Return a paged, local-only video library and every configured channel."""
 
+        page_size = max(1, min(int(page_size), 100))
         rows = self.database.recent_downloads(
-            max(1, min(int(limit), 2000)),
+            LIBRARY_MAX_RECORDS,
             terminal_only=True,
             statuses=("completed", "skipped"),
             media_types=("video", "video_note", "animation"),
         )
         groups: dict[int, dict[str, Any]] = {}
-        total = 0
+        videos: list[dict[str, Any]] = []
         for row in rows:
             path = self._local_file_path(row)
             if path is None or not path.is_file():
                 continue
-            chat_id = int(row["chat_id"])
-            group = groups.get(chat_id)
+            chat_id_value = int(row["chat_id"])
+            group = groups.get(chat_id_value)
             if group is None:
                 group = {
-                    "chat_id": chat_id,
+                    "chat_id": chat_id_value,
                     "chat_title": str(row.get("chat_title") or "未知频道"),
                     "videos": [],
+                    "count": 0,
+                    "latest_at": "",
                 }
-                groups[chat_id] = group
+                groups[chat_id_value] = group
             media_type = str(row.get("media_type") or "video")
             finished_at = str(
                 row.get("finished_at") or row.get("started_at") or ""
             )
-            file_size = int(
-                row.get("downloaded_size")
-                or row.get("total_size")
-                or path.stat().st_size
-            )
-            group["videos"].append(
-                {
-                    "id": int(row["id"]),
-                    "title": path.stem,
-                    "file_name": path.name,
-                    "extension": path.suffix.lstrip(".").upper() or "VIDEO",
-                    "media_type": media_type,
-                    "size": file_size,
-                    "size_label": self._format_size(file_size),
-                    "finished_at": finished_at,
-                    "finished_label": finished_at.replace("T", " ")[:16],
+            try:
+                file_size = int(
+                    row.get("downloaded_size")
+                    or row.get("total_size")
+                    or path.stat().st_size
+                )
+            except OSError:
+                file_size = int(
+                    row.get("downloaded_size") or row.get("total_size") or 0
+                )
+            video = {
+                "id": int(row["id"]),
+                "chat_id": chat_id_value,
+                "chat_title": group["chat_title"],
+                "title": path.stem,
+                "file_name": path.name,
+                "extension": path.suffix.lstrip(".").upper() or "VIDEO",
+                "media_type": media_type,
+                "size": file_size,
+                "size_label": self._format_size(file_size),
+                "finished_at": finished_at,
+                "finished_label": finished_at.replace("T", " ")[:16],
+                "thumbnail_url": f"/api/downloads/{int(row['id'])}/thumbnail",
+            }
+            group["videos"].append(video)
+            group["latest_at"] = max(str(group["latest_at"]), finished_at)
+            videos.append(video)
+
+        list_chats = getattr(self.database, "list_chats", None)
+        if callable(list_chats):
+            for chat in list_chats():
+                chat_id_value = int(chat["id"])
+                if chat_id_value in groups:
+                    if not groups[chat_id_value].get("chat_title"):
+                        groups[chat_id_value]["chat_title"] = str(
+                            chat.get("title") or "未知频道"
+                        )
+                    continue
+                groups[chat_id_value] = {
+                    "chat_id": chat_id_value,
+                    "chat_title": str(chat.get("title") or "未知频道"),
+                    "videos": [],
+                    "count": 0,
+                    "latest_at": "",
                 }
-            )
-            total += 1
-        grouped = list(groups.values())
-        for group in grouped:
+
+        for group in groups.values():
             group["count"] = len(group["videos"])
+            group["videos"].sort(
+                key=lambda item: (item["finished_at"], item["id"]), reverse=True
+            )
+        videos.sort(key=lambda item: (item["finished_at"], item["id"]), reverse=True)
+        grouped = sorted(
+            groups.values(),
+            key=lambda group: (
+                int(group["count"] > 0),
+                str(group.get("latest_at") or ""),
+                str(group.get("chat_title") or ""),
+            ),
+            reverse=True,
+        )
+
+        selected_chat_id = int(chat_id) if chat_id is not None else None
+        if selected_chat_id is not None and selected_chat_id not in groups:
+            selected_chat_id = None
+        filtered = (
+            [video for video in videos if video["chat_id"] == selected_chat_id]
+            if selected_chat_id is not None
+            else videos
+        )
+        pages = max(1, (len(filtered) + page_size - 1) // page_size)
+        page = max(1, min(int(page), pages))
+        offset = (page - 1) * page_size
         return {
             "groups": grouped,
+            "videos": filtered[offset : offset + page_size],
+            "total": len(videos),
+            "filtered_total": len(filtered),
             "channel_count": len(grouped),
-            "total": total,
+            "page": page,
+            "pages": pages,
+            "page_size": page_size,
+            "selected_chat_id": selected_chat_id,
+            "previous_page": max(1, page - 1),
+            "next_page": min(pages, page + 1),
+        }
+
+    def downloaded_video_groups(self, limit: int = 500) -> dict[str, Any]:
+        """Compatibility wrapper for callers that need the unpaged group view."""
+
+        library = self.downloaded_video_library(
+            page=1,
+            page_size=max(1, min(int(limit), LIBRARY_MAX_RECORDS)),
+        )
+        return {
+            "groups": library["groups"],
+            "channel_count": library["channel_count"],
+            "total": library["total"],
         }
 
     async def start(self) -> dict[str, Any]:
@@ -634,12 +769,13 @@ class DownloaderService:
             raise ValueError("请至少添加一个启用的下载频道")
         self.state = "running"
         self.last_error = None
+        self.next_scan_at = None
         self._consecutive_terminal_failures = 0
         self._task = asyncio.create_task(self._run(), name="telegram-downloader")
         return self.snapshot()
 
     async def pause(self) -> dict[str, Any]:
-        if self.state == "running":
+        if self.state in {"running", "monitoring"}:
             self.state = "paused"
         return self.snapshot()
 
@@ -670,6 +806,7 @@ class DownloaderService:
 
     async def stop(self) -> dict[str, Any]:
         self.state = "stopped"
+        self.next_scan_at = None
         if self._task and not self._task.done():
             self._task.cancel()
             try:
@@ -797,29 +934,46 @@ class DownloaderService:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run(self) -> None:
+        """Continuously scan enabled channels, then idle until the next scan."""
+
+        auto_retry_performed = False
         try:
-            chats = [chat for chat in self.database.list_chats() if chat["enabled"]]
-            for chat in chats:
-                await self._wait_if_paused()
-                await self._download_chat(chat)
-                if self.state in {"paused", "stopped"}:
+            while self.state == "running":
+                chats = [chat for chat in self.database.list_chats() if chat["enabled"]]
+                if not chats:
+                    raise ValueError("请至少添加一个启用的下载频道")
+                for chat in chats:
+                    await self._wait_if_paused()
+                    await self._download_chat(chat)
+                    if self.state in {"paused", "stopped"}:
+                        break
+                if self.state != "running":
                     break
 
-            # Once the normal queue is exhausted, give terminal failures one
-            # final automatic pass. Retry records run before the task can enter
-            # the completed state, but this cycle is not repeated indefinitely.
-            requeue = getattr(self.database, "requeue_failed_downloads", None)
-            if self.state == "running" and callable(requeue):
-                requeued = int(requeue(AUTO_RETRY_FAILED_LIMIT) or 0)
-                if requeued:
-                    self.current_chat = "失败资源重试"
-                    for chat in chats:
-                        await self._wait_if_paused()
-                        await self._download_chat(chat)
-                        if self.state in {"paused", "stopped"}:
-                            break
-            if self.state == "running":
-                self.state = "completed"
+                requeue = getattr(self.database, "requeue_failed_downloads", None)
+                if not auto_retry_performed and callable(requeue):
+                    auto_retry_performed = True
+                    requeued = int(requeue(AUTO_RETRY_FAILED_LIMIT) or 0)
+                    if requeued:
+                        self.current_chat = "失败资源重试"
+                        for chat in chats:
+                            await self._wait_if_paused()
+                            await self._download_chat(chat)
+                            if self.state in {"paused", "stopped"}:
+                                break
+                if self.state != "running":
+                    break
+
+                self.current_chat = None
+                self.state = "monitoring"
+                self.next_scan_at = time.time() + AUTO_SCAN_INTERVAL_SECONDS
+                await self._sleep_with_control(
+                    AUTO_SCAN_INTERVAL_SECONDS,
+                    respect_control=True,
+                )
+                self.next_scan_at = None
+                if self.state == "monitoring":
+                    self.state = "running"
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -828,6 +982,7 @@ class DownloaderService:
             self.state = "error"
         finally:
             self.current_chat = None
+            self.next_scan_at = None
             self._active.clear()
 
     async def start_direct_download(
@@ -1275,6 +1430,34 @@ class DownloaderService:
                 "已停止本次下载；临时文件已保留，可稍后继续"
             ) from exc
 
+    async def _cache_message_thumbnail(
+        self,
+        *,
+        chat_ref: int | str | None,
+        message: Any,
+        client: Any | None,
+    ) -> None:
+        if chat_ref is None or self.telegram is None:
+            return
+        cache_thumbnail = getattr(self.telegram, "cache_message_thumbnail", None)
+        if not callable(cache_thumbnail):
+            return
+        try:
+            await asyncio.wait_for(
+                cache_thumbnail(str(chat_ref), message, client=client),
+                timeout=12.0,
+            )
+        except asyncio.CancelledError:
+            # The media and database record are already complete at this
+            # point; a stop request must not turn that into a retry record.
+            return
+        except Exception:
+            logger.warning(
+                "Unable to cache thumbnail for message %s",
+                getattr(message, "id", "unknown"),
+                exc_info=True,
+            )
+
     async def _perform_download_message(
         self,
         *,
@@ -1345,6 +1528,11 @@ class DownloaderService:
                 next_retry_at=None,
             )
             self._record_terminal_success()
+            await self._cache_message_thumbnail(
+                chat_ref=chat_ref,
+                message=message,
+                client=client,
+            )
             return True
 
         # Preserve files written directly by older versions so they can resume.
@@ -1368,6 +1556,11 @@ class DownloaderService:
                 next_retry_at=None,
             )
             self._record_terminal_success()
+            await self._cache_message_thumbnail(
+                chat_ref=chat_ref,
+                message=message,
+                client=client,
+            )
             return True
 
         start_size = resumable_download_offset(partial, total_size)
@@ -1606,6 +1799,11 @@ class DownloaderService:
                             content_hash=content_hash,
                         )
                     self._record_terminal_success()
+                    await self._cache_message_thumbnail(
+                        chat_ref=chat_ref,
+                        message=message,
+                        client=client,
+                    )
                     return True
                 except asyncio.CancelledError:
                     self.database.update_download(

@@ -193,11 +193,22 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         app.state.services = Services(database, settings, telegram, downloader, bot)
         app.state.runtime = runtime
         logger.info("%s %s started", APP_NAME, APP_VERSION)
+        bot_start_task: asyncio.Task[dict[str, Any]] | None = None
         try:
             if runtime.start_downloader:
-                await bot.start()
+                # Telegram can take a long time to connect when the network is
+                # unavailable. Start it in the background so the local Web UI
+                # and cached library remain available immediately.
+                bot_start_task = asyncio.create_task(
+                    bot.start(),
+                    name="telegram-bot-startup",
+                )
+                app.state.bot_start_task = bot_start_task
             yield
         finally:
+            if bot_start_task is not None and not bot_start_task.done():
+                bot_start_task.cancel()
+                await asyncio.gather(bot_start_task, return_exceptions=True)
             await bot.close()
             await downloader.close()
             await telegram.close()
@@ -467,6 +478,7 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         return {
             "api_configured": services.settings.api_configured,
             "connected": services.settings.telegram_connected,
+            "network_connected": services.telegram.is_network_connected(),
             "has_session": services.telegram.has_session_file(),
         }
 
@@ -836,6 +848,50 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
             headers={"Cache-Control": "private, max-age=86400"},
         )
 
+    @app.get(
+        "/api/downloads/{download_id}/thumbnail",
+        dependencies=[Depends(require_admin)],
+    )
+    async def download_thumbnail(download_id: int, request: Request) -> FileResponse:
+        services = service_container(request)
+        record = services.database.get_download(download_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="下载记录不存在")
+        chat = services.database.get_chat(int(record["chat_id"]))
+        if chat is None or not chat.get("chat_ref"):
+            raise HTTPException(status_code=404, detail="频道信息不存在")
+
+        cached = services.telegram.get_cached_message_thumbnail_file(
+            str(chat["chat_ref"]),
+            int(record["message_id"]),
+        )
+        if cached is not None:
+            return FileResponse(
+                cached,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "private, max-age=86400"},
+            )
+        if (
+            not services.settings.telegram_connected
+            or not services.telegram.is_network_connected()
+        ):
+            raise HTTPException(status_code=404, detail="缩略图尚未缓存")
+        try:
+            path, media_type = await asyncio.wait_for(
+                services.telegram.get_message_thumbnail_file(
+                    str(chat["chat_ref"]),
+                    int(record["message_id"]),
+                ),
+                timeout=12.0,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail="缩略图暂不可用") from exc
+        return FileResponse(
+            path,
+            media_type=media_type,
+            headers={"Cache-Control": "private, max-age=86400"},
+        )
+
     @app.get("/api/downloads/status", dependencies=[Depends(require_admin)])
     async def download_status(request: Request) -> dict[str, Any]:
         return service_container(request).downloader.snapshot()
@@ -910,7 +966,20 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
             return RedirectResponse("/setup", status_code=303)
         if not request.session.get("authenticated"):
             return RedirectResponse("/login", status_code=303)
-        library = services.downloader.downloaded_video_groups()
+        try:
+            page = max(1, int(request.query_params.get("page", "1")))
+        except (TypeError, ValueError):
+            page = 1
+        channel_value = str(request.query_params.get("channel", "")).strip()
+        try:
+            selected_channel_id = int(channel_value) if channel_value else None
+        except ValueError:
+            selected_channel_id = None
+        library = services.downloader.downloaded_video_library(
+            page=page,
+            page_size=20,
+            chat_id=selected_channel_id,
+        )
         return templates.TemplateResponse(
             request=request,
             name="home.html",
@@ -918,8 +987,15 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
                 request,
                 page="home",
                 groups=library["groups"],
+                videos=library["videos"],
                 video_total=library["total"],
+                filtered_total=library["filtered_total"],
                 channel_total=library["channel_count"],
+                library_page=library["page"],
+                library_pages=library["pages"],
+                previous_page=library["previous_page"],
+                next_page=library["next_page"],
+                selected_channel_id=library["selected_chat_id"],
                 telegram_connected=services.settings.telegram_connected,
             ),
         )

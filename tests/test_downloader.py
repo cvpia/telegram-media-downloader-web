@@ -551,6 +551,102 @@ def test_build_group_destination_uses_video_caption(tmp_path: Path):
     assert destination.name == "频道视频标题.mp4"
 
 
+def test_build_destination_bounds_long_utf8_filename_and_folder(tmp_path: Path):
+    message = SimpleNamespace(
+        id=14,
+        date=datetime(2025, 1, 1, tzinfo=UTC),
+        caption="超长频道视频标题" * 80,
+        text="",
+    )
+    media = SimpleNamespace(mime_type="video/mp4")
+
+    destination = build_destination(
+        tmp_path,
+        ["chat_title"],
+        "{file_name}",
+        "超长频道名称" * 60,
+        "video",
+        message,
+        "movie.mp4",
+    )
+
+    assert destination.suffix == ".mp4"
+    assert len(destination.name.encode("utf-8")) <= 180
+    assert len(destination.parent.name.encode("utf-8")) <= 120
+
+
+def test_build_group_destination_bounds_long_utf8_filename(tmp_path: Path):
+    message = SimpleNamespace(
+        id=15,
+        date=datetime(2025, 1, 1, tzinfo=UTC),
+        caption="频道更新" * 120,
+        text="",
+    )
+    media = SimpleNamespace(mime_type="video/mp4")
+
+    destination = build_group_destination(
+        tmp_path,
+        "Demo",
+        "video",
+        message,
+        "movie.mp4",
+    )
+
+    assert destination.suffix == ".mp4"
+    assert len(destination.name.encode("utf-8")) <= 180
+
+
+def test_downloaded_video_library_pages_twenty_and_lists_empty_channels(
+    tmp_path: Path,
+):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    first_chat = database.upsert_chat("@first", "First Channel")
+    second_chat = database.upsert_chat("@second", "Second Channel")
+    database.upsert_chat("@empty", "Empty Channel")
+    directory = tmp_path / "downloads"
+    directory.mkdir()
+
+    for index in range(25):
+        path = directory / f"video-{index:02d}.mp4"
+        path.write_bytes(b"video")
+        record_id = database.create_download(
+            first_chat["id"],
+            "First Channel",
+            index + 1,
+            str(path),
+            "video",
+            5,
+        )
+        database.update_download(record_id, status="completed", downloaded_size=5)
+
+    service = DownloaderService(
+        database,
+        SimpleNamespace(download_dir=lambda: directory),
+        telegram=None,
+    )
+
+    first_page = service.downloaded_video_library(page=1, page_size=20)
+    second_page = service.downloaded_video_library(page=2, page_size=20)
+    empty_page = service.downloaded_video_library(
+        chat_id=second_chat["id"],
+        page=1,
+        page_size=20,
+    )
+
+    assert first_page["total"] == 25
+    assert first_page["pages"] == 2
+    assert len(first_page["videos"]) == 20
+    assert len(second_page["videos"]) == 5
+    assert first_page["channel_count"] == 3
+    assert {group["chat_title"] for group in first_page["groups"]} == {
+        "First Channel",
+        "Second Channel",
+        "Empty Channel",
+    }
+    assert empty_page["filtered_total"] == 0
+
+
 def test_downloader_history_page_uses_offset_and_total(tmp_path: Path):
     calls = []
     database = SimpleNamespace(
@@ -1191,7 +1287,7 @@ def test_circuit_breaker_pauses_after_consecutive_terminal_failures():
 
 
 @pytest.mark.asyncio
-async def test_run_retries_failed_downloads_after_normal_queue(monkeypatch):
+async def test_run_retries_failures_once_then_scans_channels_again(monkeypatch):
     chat = {"id": 1, "title": "Demo", "enabled": 1}
     requeue_limits = []
 
@@ -1206,6 +1302,7 @@ async def test_run_retries_failed_downloads_after_normal_queue(monkeypatch):
     service = DownloaderService(database, SimpleNamespace(), telegram=None)
     service.state = "running"
     calls = []
+    monkeypatch.setattr("app.downloader.AUTO_SCAN_INTERVAL_SECONDS", 0.0)
 
     async def fake_download_chat(received_chat):
         calls.append(
@@ -1215,15 +1312,18 @@ async def test_run_retries_failed_downloads_after_normal_queue(monkeypatch):
                 "state": service.state,
             }
         )
+        if len(calls) == 3:
+            service.state = "stopped"
 
     monkeypatch.setattr(service, "_download_chat", fake_download_chat)
 
     await service._run()
 
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert requeue_limits == [AUTO_RETRY_FAILED_LIMIT]
     assert calls[1]["current_chat"] == "失败资源重试"
-    assert service.state == "completed"
+    assert calls[2]["current_chat"] is None
+    assert service.state == "stopped"
 
 
 @pytest.mark.asyncio

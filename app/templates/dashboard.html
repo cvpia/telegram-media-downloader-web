@@ -2,7 +2,7 @@
 {% block title %}下载监控 · {{ app_name }}{% endblock %}
 {% block content %}
 <section class="content-heading">
-  <div><div class="eyebrow">DOWNLOAD MONITOR</div><h1>下载监控</h1><p class="muted">实时查看下载速度、任务进度、队列状态和存储空间；当前任务完成后会优先自动重试失败资源。</p></div>
+  <div><div class="eyebrow">DOWNLOAD MONITOR</div><h1>下载监控</h1><p class="muted">实时查看下载速度、任务进度、队列状态和存储空间；队列完成后会持续检查频道更新并自动下载新内容。</p></div>
   <div class="button-row" id="download-controls">
     <button class="button button-primary" data-action="start">开始下载</button>
     <button class="button button-ghost" data-action="pause">暂停</button>
@@ -126,7 +126,7 @@
 {% block scripts %}
 <script>
 window.__TMD_BOOTSTRAP__ = {{ status|tojson }};
-const stateLabels = { stopped: '待机', running: '运行中', paused: '已暂停', completed: '已完成', error: '异常' };
+const stateLabels = { stopped: '待机', running: '运行中', monitoring: '自动监控', paused: '已暂停', completed: '已完成', error: '异常' };
 const historyLabels = { downloading: '下载中', retry_wait: '等待重试', completed: '已完成', failed: '失败', skipped: '已跳过' };
 const mediaTypeLabels = { audio: '音频', document: '文档', photo: '图片', video: '视频', voice: '语音', video_note: '视频消息', animation: '动画' };
 const mediaIconPaths = {
@@ -406,7 +406,15 @@ function renderStatus(data) {
   const state = document.getElementById('stat-state');
   state.textContent = stateLabels[data.state] || data.state;
   state.dataset.state = data.state;
-  document.getElementById('stat-current').textContent = data.current_chat || (data.state === 'running' ? '正在扫描下载来源' : data.state === 'completed' ? '本轮任务已全部完成' : '下载服务处于待机状态');
+  document.getElementById('stat-current').textContent = data.current_chat || (
+    data.state === 'running'
+      ? '正在扫描下载来源'
+      : data.state === 'monitoring'
+        ? '本轮下载已完成，等待下一次频道检查'
+        : data.state === 'completed'
+          ? '本轮任务已全部完成'
+          : '下载服务处于待机状态'
+  );
 
   const active = data.active || [];
   const chats = data.chats || [];
