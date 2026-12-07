@@ -982,7 +982,7 @@
 
   function Deployment() {
     const composeCode = "git clone https://github.com/cvpia/telegram-media-downloader-web.git\ncd telegram-media-downloader-web\ndocker compose up -d --build";
-    const imageCode = "docker pull docker.1ms.run/xxoo520zls/telegram-media-downloader-web:3.18.0\ndocker tag docker.1ms.run/xxoo520zls/telegram-media-downloader-web:3.18.0 xxoo520zls/telegram-media-downloader-web:3.18.0\ndocker compose up -d";
+    const imageCode = "docker pull docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest\ndocker tag docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest xxoo520zls/telegram-media-downloader-web:3.18.0\ndocker compose up -d";
 
     return (
       <section className="section deploy-section" id="deploy">

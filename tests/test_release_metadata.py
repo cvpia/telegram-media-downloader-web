@@ -47,7 +47,7 @@ def test_web_release_assets_use_current_version() -> None:
     )
 
     image_reference = f"{IMAGE_NAME}:{APP_VERSION}"
-    accelerated_reference = f"docker.1ms.run/{image_reference}"
+    accelerated_reference = f"docker.1ms.run/{IMAGE_NAME}:latest"
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     assert f'|| "{APP_VERSION}"' in landing_js
     assert image_reference in landing_js

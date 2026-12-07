@@ -132,8 +132,8 @@ docker pull xxoo520zls/telegram-media-downloader-web:3.18.0
 国内网络可使用 1ms.run 国内加速源拉取同一个镜像：
 
 ```bash
-docker pull docker.1ms.run/xxoo520zls/telegram-media-downloader-web:3.18.0
-docker tag docker.1ms.run/xxoo520zls/telegram-media-downloader-web:3.18.0 \
+docker pull docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest
+docker tag docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest \
   xxoo520zls/telegram-media-downloader-web:3.18.0
 ```
 
