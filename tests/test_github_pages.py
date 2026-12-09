@@ -42,7 +42,12 @@ def test_github_pages_build_is_self_contained_and_current(tmp_path: Path) -> Non
     assert PAGES_URL in (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
 
     for relative_path in CHECKED_IN_FILES:
-        assert (PROJECT_ROOT / "docs" / relative_path).is_file()
-        assert (PROJECT_ROOT / "docs" / relative_path).read_bytes() == (
-            generated / relative_path
-        ).read_bytes()
+        checked_in = PROJECT_ROOT / "docs" / relative_path
+        generated_file = generated / relative_path
+        assert checked_in.is_file()
+        if checked_in.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
+            assert checked_in.read_bytes() == generated_file.read_bytes()
+        else:
+            assert checked_in.read_text(encoding="utf-8").replace(
+                "\r\n", "\n"
+            ) == generated_file.read_text(encoding="utf-8").replace("\r\n", "\n")

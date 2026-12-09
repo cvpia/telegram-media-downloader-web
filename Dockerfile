@@ -24,7 +24,10 @@ ARG PIP_TRUSTED_HOST=mirrors.aliyun.com
 COPY requirements-dev.txt .
 RUN pip install --index-url "$PIP_INDEX_URL" --trusted-host "$PIP_TRUSTED_HOST" -r requirements-dev.txt
 COPY tests ./tests
-COPY pyproject.toml .
+COPY pyproject.toml ./
+COPY README.md CHANGELOG.md docker-compose.yml Dockerfile .dockerignore ./
+COPY scripts ./scripts
+COPY docs ./docs
 CMD ["pytest"]
 
 FROM base AS runtime

@@ -21,6 +21,20 @@ def test_docker_build_uses_domestic_mirrors() -> None:
     assert ".run" in dockerignore.splitlines()
 
 
+def test_docker_test_stage_includes_release_fixtures() -> None:
+    dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    test_stage = dockerfile.split("FROM base AS test", 1)[1].split(
+        "FROM base AS runtime", 1
+    )[0]
+
+    assert "COPY scripts ./scripts" in test_stage
+    assert "COPY docs ./docs" in test_stage
+    assert (
+        "COPY README.md CHANGELOG.md docker-compose.yml Dockerfile .dockerignore ./"
+        in test_stage
+    )
+
+
 def test_release_version_is_consistent_across_distribution_metadata() -> None:
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
