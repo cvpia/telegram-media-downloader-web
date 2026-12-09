@@ -556,8 +556,12 @@ def test_dashboard_monitoring_page_and_edit_wizard(client: TestClient, monkeypat
     assert 'data-monitor-tab="history"' in dashboard.text
     assert 'id="history-page-info"' in dashboard.text
     assert 'id="history-page-jump"' in dashboard.text
-    assert 'data-history-status="success"' in dashboard.text
+    assert 'data-history-status="completed"' in dashboard.text
+    assert 'data-history-status="skipped"' in dashboard.text
+    assert 'data-history-status="duplicates"' in dashboard.text
     assert 'data-history-status="failed"' in dashboard.text
+    assert "historySignature" in dashboard.text
+    assert "任务完成时自动刷新" in dashboard.text
     assert "window.addEventListener('pagehide'" in dashboard.text
     assert "source.close()" in dashboard.text
     assert "window.addEventListener('pageshow'" in dashboard.text
@@ -907,15 +911,28 @@ def test_media_preview_direct_download_and_history_api(
     retrying_id = services.database.create_download(
         chat["id"], "Media Demo", 4, str(first_file), "video", 9
     )
+    skipped_id = services.database.create_download(
+        chat["id"], "Media Demo", 5, str(second_file), "video", 9
+    )
+    duplicate_id = services.database.create_download(
+        chat["id"], "Media Demo", 6, str(first_file), "video", 9
+    )
     services.database.update_download(retrying_id, status="retry_wait")
     services.database.update_download(first_id, status="completed", downloaded_size=9)
     services.database.update_download(second_id, status="completed", downloaded_size=9)
+    services.database.update_download(skipped_id, status="skipped", downloaded_size=9)
+    services.database.update_download(
+        duplicate_id,
+        status="skipped",
+        error_code="Duplicate",
+        duplicate_of_id=first_id,
+    )
 
     history = client.get("/api/downloads/history?page=1&page_size=1")
     assert history.status_code == 200, history.text
     payload = history.json()
-    assert payload["total"] == 4
-    assert payload["pages"] == 4
+    assert payload["total"] == 6
+    assert payload["pages"] == 6
     assert len(payload["items"]) == 1
     all_history = client.get(
         "/api/downloads/history?page=1&page_size=10&status=all"
@@ -923,19 +940,38 @@ def test_media_preview_direct_download_and_history_api(
     assert {item["id"] for item in all_history["items"]} == {
         first_id,
         second_id,
+        skipped_id,
+        duplicate_id,
         downloading_id,
         retrying_id,
     }
-    assert all_history["counts"] == {"all": 4, "success": 2, "failed": 1}
-    success_history = client.get(
-        "/api/downloads/history?page=1&page_size=10&status=success"
+    assert all_history["counts"] == {
+        "all": 6,
+        "completed": 2,
+        "skipped": 1,
+        "duplicates": 1,
+        "failed": 1,
+    }
+    completed_history = client.get(
+        "/api/downloads/history?page=1&page_size=10&status=completed"
+    )
+    skipped_history = client.get(
+        "/api/downloads/history?page=1&page_size=10&status=skipped"
+    )
+    duplicate_history = client.get(
+        "/api/downloads/history?page=1&page_size=10&status=duplicates"
     )
     failed_history = client.get(
         "/api/downloads/history?page=1&page_size=10&status=failed"
     )
-    assert success_history.json()["total"] == 2
-    assert success_history.json()["counts"]["success"] == 2
-    assert all(item["available"] is True for item in success_history.json()["items"])
+    assert completed_history.json()["total"] == 2
+    assert completed_history.json()["counts"]["completed"] == 2
+    assert all(item["available"] is True for item in completed_history.json()["items"])
+    assert skipped_history.json()["total"] == 1
+    assert skipped_history.json()["items"][0]["id"] == skipped_id
+    assert duplicate_history.json()["total"] == 1
+    assert duplicate_history.json()["items"][0]["id"] == duplicate_id
+    assert duplicate_history.json()["items"][0]["error_code"] == "Duplicate"
     assert failed_history.json()["total"] == 1
     assert failed_history.json()["items"][0]["id"] == retrying_id
     assert failed_history.json()["counts"]["failed"] == 1

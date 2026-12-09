@@ -194,6 +194,7 @@ def test_downloader_snapshot_reports_speed_progress_and_disk(tmp_path: Path):
         "percent": 50.0,
         "eta_seconds": 5,
         "completed_count": 2,
+            "skipped_count": 1,
         "failed_count": 1,
         "retry_wait_count": 1,
         "duplicate_count": 0,
@@ -379,6 +380,77 @@ async def test_download_slot_allows_ten_concurrent_downloads(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_download_slot_gives_preferred_source_the_next_free_slot():
+    settings = SimpleNamespace(max_concurrent_downloads=lambda: 2)
+    service = DownloaderService(SimpleNamespace(), settings, telegram=None)
+    started: list[str] = []
+    occupied = {name: asyncio.Event() for name in ("first", "second", "normal", "priority")}
+    release = {name: asyncio.Event() for name in occupied}
+
+    async def use_slot(name: str, *, priority: bool) -> None:
+        async with service._download_slot(priority=priority):
+            started.append(name)
+            occupied[name].set()
+            await release[name].wait()
+
+    first = asyncio.create_task(use_slot("first", priority=False))
+    second = asyncio.create_task(use_slot("second", priority=False))
+    await asyncio.wait_for(
+        asyncio.gather(occupied["first"].wait(), occupied["second"].wait()),
+        timeout=1,
+    )
+
+    normal = asyncio.create_task(use_slot("normal", priority=False))
+    await asyncio.sleep(0)
+    priority = asyncio.create_task(use_slot("priority", priority=True))
+    await asyncio.sleep(0)
+
+    release["first"].set()
+    await asyncio.wait_for(occupied["priority"].wait(), timeout=1)
+    assert started == ["first", "second", "priority"]
+    assert service._download_slots_in_use == 2
+    assert not occupied["normal"].is_set()
+
+    release["second"].set()
+    await asyncio.wait_for(occupied["normal"].wait(), timeout=1)
+    release["normal"].set()
+    release["priority"].set()
+    await asyncio.gather(first, second, normal, priority)
+    assert service._download_slots_in_use == 0
+
+
+@pytest.mark.asyncio
+async def test_download_chats_scans_sources_concurrently():
+    service = DownloaderService(SimpleNamespace(), SimpleNamespace(), telegram=None)
+    service.state = "running"
+    both_started = asyncio.Event()
+    release = asyncio.Event()
+    started: list[int] = []
+
+    async def fake_download_chat(chat):
+        started.append(int(chat["id"]))
+        if len(started) == 2:
+            both_started.set()
+        await release.wait()
+
+    service._download_chat = fake_download_chat
+    scan = asyncio.create_task(
+        service._download_chats(
+            [
+                {"id": 2, "title": "Preferred"},
+                {"id": 1, "title": "Other"},
+            ],
+            retry=False,
+        )
+    )
+
+    await asyncio.wait_for(both_started.wait(), timeout=1)
+    assert sorted(started) == [1, 2]
+    release.set()
+    await scan
+
+
+@pytest.mark.asyncio
 async def test_refresh_concurrency_updates_telegram_transmission_limit():
     limits = []
     telegram = SimpleNamespace(
@@ -427,7 +499,11 @@ async def test_download_chat_schedules_messages_concurrently(monkeypatch):
             (chat_id, message_id)
         ),
     )
-    settings = SimpleNamespace(media_types=lambda: ["video"], file_formats=lambda: {})
+    settings = SimpleNamespace(
+        media_types=lambda: ["video"],
+        file_formats=lambda: {},
+        preferred_download_chat_id=lambda: 1,
+    )
     fake_client = FakeClient()
     telegram = SimpleNamespace(get_client=lambda: _async_value(fake_client))
     service = DownloaderService(database, settings, telegram)
@@ -435,10 +511,12 @@ async def test_download_chat_schedules_messages_concurrently(monkeypatch):
     active = 0
     max_active = 0
     clients = []
+    priorities = []
 
     async def fake_download(**kwargs):
         nonlocal active, max_active
         clients.append(kwargs.get("client_override"))
+        priorities.append(kwargs.get("download_priority"))
         active += 1
         max_active = max(max_active, active)
         await asyncio.sleep(0.05)
@@ -463,6 +541,7 @@ async def test_download_chat_schedules_messages_concurrently(monkeypatch):
 
     assert max_active == 3
     assert clients == [fake_client, fake_client, fake_client]
+    assert priorities == [True, True, True]
     assert last_messages == [(1, 3)]
 
 
@@ -712,7 +791,9 @@ def test_downloader_history_page_uses_offset_and_total(tmp_path: Path):
         "status": "all",
         "counts": {
             "all": 37,
-            "success": 25,
+            "completed": 20,
+            "skipped": 5,
+            "duplicates": 0,
             "failed": 12,
         },
     }
@@ -740,15 +821,26 @@ def test_downloader_history_page_filters_failed_records(tmp_path: Path):
 
     assert page["status"] == "failed"
     assert page["total"] == 4
-    assert page["counts"] == {"all": 12, "success": 8, "failed": 4}
+    assert page["counts"] == {
+        "all": 12,
+        "completed": 8,
+        "skipped": 0,
+        "duplicates": 0,
+        "failed": 4,
+    }
     assert calls[0] == {
         "terminal_only": False,
         "statuses": ("failed", "retry_wait"),
+        "duplicate_only": None,
     }
     assert calls[1] == (
         10,
         0,
-        {"terminal_only": False, "statuses": ("failed", "retry_wait")},
+        {
+            "terminal_only": False,
+            "statuses": ("failed", "retry_wait"),
+            "duplicate_only": None,
+        },
     )
 
 
@@ -803,6 +895,53 @@ async def test_download_resumes_from_partial_chunk(tmp_path: Path, monkeypatch):
     assert destination.read_bytes() == payload
     assert not partial.exists()
     assert any(update[1].get("status") == "completed" for update in updates)
+
+
+@pytest.mark.asyncio
+async def test_successful_download_appears_in_completed_history(tmp_path: Path, monkeypatch):
+    payload = b"successful-download-record"
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    chat = database.upsert_chat("@success", "Success Channel")
+    destination = tmp_path / "Success Channel" / "success.mp4"
+
+    class FakeClient:
+        async def get_file(self, file_id, file_size, offset, limit=0):
+            yield payload
+
+    settings = SimpleNamespace(
+        download_dir=lambda: tmp_path,
+        max_concurrent_downloads=lambda: 3,
+    )
+    service = DownloaderService(
+        database,
+        settings,
+        SimpleNamespace(get_client=lambda: _async_value(FakeClient())),
+    )
+    monkeypatch.setattr("app.downloader.FileId.decode", lambda file_id: file_id)
+
+    success = await service._perform_download_message(
+        message=SimpleNamespace(id=21),
+        media=SimpleNamespace(
+            file_id="telegram-success",
+            file_unique_id="telegram-unique-success",
+            file_size=len(payload),
+        ),
+        media_type="video",
+        file_name="success.mp4",
+        chat_id=chat["id"],
+        chat_title="Success Channel",
+        destination_override=destination,
+    )
+
+    all_page = service.history_page(page=1, page_size=10)
+    page = service.history_page(page=1, page_size=10, status_filter="completed")
+    assert success is True
+    assert any(item["message_id"] == 21 for item in all_page["items"])
+    assert page["total"] == 1
+    assert page["items"][0]["message_id"] == 21
+    assert page["items"][0]["status"] == "completed"
+    assert page["items"][0]["available"] is True
 
 
 @pytest.mark.asyncio

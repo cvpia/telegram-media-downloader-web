@@ -1,6 +1,6 @@
 services:
   telegram-media-downloader:
-    image: xxoo520zls/telegram-media-downloader-web:3.19.2
+    image: xxoo520zls/telegram-media-downloader-web:3.19.3
     build:
       context: .
       target: runtime

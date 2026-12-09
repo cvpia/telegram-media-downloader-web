@@ -719,7 +719,10 @@ class Database:
     def duplicate_download_count(self) -> int:
         with self._lock, self._connect() as connection:
             row = connection.execute(
-                "SELECT COUNT(*) AS count FROM downloads WHERE error_code = 'Duplicate'"
+                """
+                SELECT COUNT(*) AS count FROM downloads
+                WHERE status = 'skipped' AND error_code = 'Duplicate'
+                """
             ).fetchone()
         return int(row["count"])
 
@@ -770,6 +773,7 @@ class Database:
         terminal_only: bool = False,
         statuses: tuple[str, ...] | None = None,
         media_types: tuple[str, ...] | None = None,
+        duplicate_only: bool | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         values: list[Any] = []
@@ -783,6 +787,10 @@ class Database:
             placeholders = ", ".join("?" for _ in media_types)
             clauses.append(f"media_type IN ({placeholders})")
             values.extend(media_types)
+        if duplicate_only is True:
+            clauses.append("COALESCE(error_code, '') = 'Duplicate'")
+        elif duplicate_only is False:
+            clauses.append("COALESCE(error_code, '') <> 'Duplicate'")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         values.extend((limit, max(0, offset)))
         with self._lock, self._connect() as connection:
@@ -797,6 +805,7 @@ class Database:
         *,
         terminal_only: bool = False,
         statuses: tuple[str, ...] | None = None,
+        duplicate_only: bool | None = None,
     ) -> int:
         clauses: list[str] = []
         values: list[Any] = []
@@ -806,6 +815,10 @@ class Database:
             placeholders = ", ".join("?" for _ in statuses)
             clauses.append(f"status IN ({placeholders})")
             values.extend(statuses)
+        if duplicate_only is True:
+            clauses.append("COALESCE(error_code, '') = 'Duplicate'")
+        elif duplicate_only is False:
+            clauses.append("COALESCE(error_code, '') <> 'Duplicate'")
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock, self._connect() as connection:
             row = connection.execute(

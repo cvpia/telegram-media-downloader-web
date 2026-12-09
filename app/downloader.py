@@ -333,6 +333,7 @@ class DownloaderService:
         self._active_lock = asyncio.Lock()
         self._concurrency_condition = asyncio.Condition()
         self._download_slots_in_use = 0
+        self._priority_download_waiters = 0
         self._direct_tasks: set[asyncio.Task[None]] = set()
         self._thumbnail_cache_tasks: dict[tuple[str, int], asyncio.Task[None]] = {}
         self._consecutive_terminal_failures = 0
@@ -485,6 +486,7 @@ class DownloaderService:
                     else None
                 ),
                 "completed_count": int(counts.get("completed", 0)),
+                "skipped_count": int(counts.get("skipped", 0)),
                 "failed_count": int(counts.get("failed", 0)),
                 "retry_wait_count": int(counts.get("retry_wait", 0)),
                 "duplicate_count": duplicate_count,
@@ -500,15 +502,30 @@ class DownloaderService:
         status_filter: str = "all",
     ) -> dict[str, Any]:
         page_size = max(1, min(int(page_size), 50))
-        if status_filter not in {"all", "success", "failed"}:
+        aliases = {"success": "completed", "duplicate": "duplicates"}
+        status_filter = aliases.get(status_filter, status_filter)
+        if status_filter not in {
+            "all",
+            "completed",
+            "skipped",
+            "duplicates",
+            "failed",
+        }:
             status_filter = "all"
         statuses = {
-            "success": ("completed", "skipped"),
+            "completed": ("completed",),
+            "skipped": ("skipped",),
+            "duplicates": ("skipped",),
             "failed": ("failed", "retry_wait"),
+        }.get(status_filter)
+        duplicate_only = {
+            "skipped": False,
+            "duplicates": True,
         }.get(status_filter)
         total = self.database.count_downloads(
             terminal_only=False,
             statuses=statuses,
+            duplicate_only=duplicate_only,
         )
         pages = max(1, (total + page_size - 1) // page_size)
         page = max(1, min(int(page), pages))
@@ -517,12 +534,16 @@ class DownloaderService:
             offset=(page - 1) * page_size,
             terminal_only=False,
             statuses=statuses,
+            duplicate_only=duplicate_only,
         )
         counter = getattr(self.database, "download_counts", None)
         counts = counter() if callable(counter) else {}
-        success_count = int(counts.get("completed", 0)) + int(
-            counts.get("skipped", 0)
+        duplicate_counter = getattr(self.database, "duplicate_download_count", None)
+        duplicate_count = (
+            int(duplicate_counter() or 0) if callable(duplicate_counter) else 0
         )
+        completed_count = int(counts.get("completed", 0))
+        skipped_count = max(0, int(counts.get("skipped", 0)) - duplicate_count)
         failed_count = int(counts.get("failed", 0)) + int(
             counts.get("retry_wait", 0)
         )
@@ -546,7 +567,9 @@ class DownloaderService:
                         "failed",
                     )
                 ),
-                "success": success_count,
+                "completed": completed_count,
+                "skipped": skipped_count,
+                "duplicates": duplicate_count,
                 "failed": failed_count,
             },
         }
@@ -970,13 +993,31 @@ class DownloaderService:
                     claim.set_result(None)
 
     @asynccontextmanager
-    async def _download_slot(self):
+    async def _download_slot(self, *, priority: bool = False):
         limit = self._configured_concurrency_limit()
         async with self._concurrency_condition:
-            while self._download_slots_in_use >= limit:
-                await self._concurrency_condition.wait()
-                limit = self._configured_concurrency_limit()
-            self._download_slots_in_use += 1
+            if priority:
+                self._priority_download_waiters += 1
+                self._concurrency_condition.notify_all()
+            try:
+                while True:
+                    limit = self._configured_concurrency_limit()
+                    higher_priority_waiting = (
+                        not priority and self._priority_download_waiters > 0
+                    )
+                    if (
+                        self._download_slots_in_use < limit
+                        and not higher_priority_waiting
+                    ):
+                        break
+                    await self._concurrency_condition.wait()
+                self._download_slots_in_use += 1
+            finally:
+                if priority:
+                    self._priority_download_waiters = max(
+                        0, self._priority_download_waiters - 1
+                    )
+                    self._concurrency_condition.notify_all()
         try:
             yield
         finally:
@@ -1042,19 +1083,7 @@ class DownloaderService:
                 chats = self._enabled_chats_in_priority_order()
                 if not chats:
                     raise ValueError("请至少添加一个启用的下载频道")
-                for chat in chats:
-                    await self._wait_if_paused()
-                    try:
-                        await self._download_chat(chat)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        self.last_error = (
-                            f"频道“{chat.get('title') or chat.get('chat_ref')}”扫描异常：{exc}"
-                        )
-                        logger.exception("Channel scan failed; retrying next cycle")
-                    if self.state in {"paused", "stopped"}:
-                        break
+                await self._download_chats(chats, retry=False)
                 if self.state != "running":
                     break
 
@@ -1064,21 +1093,7 @@ class DownloaderService:
                     requeued = int(requeue(AUTO_RETRY_FAILED_LIMIT) or 0)
                     if requeued:
                         self.current_chat = "失败资源重试"
-                        for chat in chats:
-                            await self._wait_if_paused()
-                            try:
-                                await self._download_chat(chat)
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception as exc:
-                                self.last_error = (
-                                    f"频道“{chat.get('title') or chat.get('chat_ref')}”重试异常：{exc}"
-                                )
-                                logger.exception(
-                                    "Failed-resource retry scan failed; retrying next cycle"
-                                )
-                            if self.state in {"paused", "stopped"}:
-                                break
+                        await self._download_chats(chats, retry=True)
                 if self.state != "running":
                     break
 
@@ -1102,6 +1117,45 @@ class DownloaderService:
             self.current_chat = None
             self.next_scan_at = None
             self._active.clear()
+
+    async def _download_chats(
+        self,
+        chats: list[dict[str, Any]],
+        *,
+        retry: bool,
+    ) -> None:
+        """Scan channels concurrently so idle priority channels do not serialize the queue."""
+
+        async def scan(chat: dict[str, Any]) -> None:
+            await self._wait_if_paused()
+            try:
+                await self._download_chat(chat)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                phase = "重试" if retry else "扫描"
+                self.last_error = (
+                    f"频道“{chat.get('title') or chat.get('chat_ref')}”{phase}异常：{exc}"
+                )
+                logger.exception(
+                    "Failed-resource retry scan failed; retrying next cycle"
+                    if retry
+                    else "Channel scan failed; retrying next cycle"
+                )
+
+        tasks = [
+            asyncio.create_task(
+                scan(chat),
+                name=(
+                    f"channel-retry-{chat.get('id')}"
+                    if retry
+                    else f"channel-scan-{chat.get('id')}"
+                ),
+            )
+            for chat in chats
+        ]
+        if tasks:
+            await asyncio.gather(*tasks)
 
     async def start_direct_download(
         self,
@@ -1266,6 +1320,7 @@ class DownloaderService:
         chat: dict[str, Any],
         chat_ref: int | str,
         chat_title: str,
+        priority: bool = False,
     ) -> bool:
         records = self.database.resumable_downloads(chat["id"])
         if not records:
@@ -1350,6 +1405,7 @@ class DownloaderService:
                             chat_ref=chat_ref,
                             previous_attempts=int(record.get("attempt_count") or 0),
                             respect_control=True,
+                            download_priority=priority,
                         ),
                         name=f"resume-{record_id}",
                     )
@@ -1371,6 +1427,7 @@ class DownloaderService:
         file_formats: dict[str, list[str]],
         channel_filter: Any,
         client: Any | None = None,
+        priority: bool = False,
     ) -> bool:
         tasks: list[asyncio.Task[bool]] = []
         for message in reversed(batch):
@@ -1416,6 +1473,7 @@ class DownloaderService:
                         client_override=client,
                         chat_ref=chat_ref,
                         respect_control=True,
+                        download_priority=priority,
                     ),
                     name=f"download-{chat['id']}-{message.id}",
                 )
@@ -1439,12 +1497,14 @@ class DownloaderService:
         )
         self.database.update_chat_metadata(chat["id"], title=str(title))
         self.current_chat = str(title)
+        priority = int(chat["id"]) == self._preferred_chat_id()
 
         if not await self._resume_incomplete_downloads(
             client=client,
             chat=chat,
             chat_ref=chat_ref,
             chat_title=str(title),
+            priority=priority,
         ):
             return
 
@@ -1483,6 +1543,7 @@ class DownloaderService:
                 file_formats=file_formats,
                 channel_filter=channel_filter,
                 client=client,
+                priority=priority,
             ):
                 # Every item in the batch has already persisted its own
                 # failure state. Keep scanning so one bad media item cannot
@@ -1501,6 +1562,7 @@ class DownloaderService:
             file_formats=file_formats,
             channel_filter=channel_filter,
             client=client,
+            priority=priority,
         ):
             batch_failed = True
         if highest_message_id > last_message_id:
@@ -1527,9 +1589,10 @@ class DownloaderService:
         chat_ref: int | str | None = None,
         previous_attempts: int = 0,
         respect_control: bool = False,
+        download_priority: bool = False,
     ) -> bool:
         async with self._claim_unique_transfer(media_unique_id(media)):
-            async with self._download_slot():
+            async with self._download_slot(priority=download_priority):
                 return await self._perform_download_message(
                     message=message,
                     media=media,

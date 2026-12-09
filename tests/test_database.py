@@ -150,6 +150,49 @@ def test_download_history_filters_and_traffic_total(tmp_path: Path):
     assert database.download_traffic_bytes() == 475
 
 
+def test_download_history_separates_skipped_and_duplicate_records(tmp_path: Path):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    chat = database.upsert_chat("@categories", "Categories")
+    source_id = database.create_download(
+        chat["id"], "Categories", 1, "/downloads/source.mp4", "video", 100
+    )
+    skipped_id = database.create_download(
+        chat["id"], "Categories", 2, "/downloads/skipped.mp4", "video", 100
+    )
+    duplicate_id = database.create_download(
+        chat["id"], "Categories", 3, "/downloads/duplicate.mp4", "video", 100
+    )
+    database.update_download(source_id, status="completed", downloaded_size=100)
+    database.update_download(skipped_id, status="skipped", downloaded_size=100)
+    database.update_download(
+        duplicate_id,
+        status="skipped",
+        error_code="Duplicate",
+        duplicate_of_id=source_id,
+    )
+
+    skipped = database.recent_downloads(
+        statuses=("skipped",),
+        duplicate_only=False,
+    )
+    duplicate = database.recent_downloads(
+        statuses=("skipped",),
+        duplicate_only=True,
+    )
+
+    assert [item["id"] for item in skipped] == [skipped_id]
+    assert [item["id"] for item in duplicate] == [duplicate_id]
+    assert database.count_downloads(
+        statuses=("skipped",),
+        duplicate_only=False,
+    ) == 1
+    assert database.count_downloads(
+        statuses=("skipped",),
+        duplicate_only=True,
+    ) == 1
+
+
 def test_deleting_download_excludes_future_scans_and_single_retry(
     tmp_path: Path,
 ):

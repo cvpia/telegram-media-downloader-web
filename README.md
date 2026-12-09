@@ -2,7 +2,7 @@
 
 基于 FastAPI 重写的 Telegram 媒体下载器。目标是把原项目需要手工编辑 YAML、进入终端完成首次登录的流程，改成浏览器内一次完成。
 
-当前版本：**3.19.2**
+当前版本：**3.19.3**
 
 ## 功能
 - `/` 直接进入视频首页，未完成配置时自动跳转配置向导；下载监控位于 `/dashboard`
@@ -126,7 +126,7 @@ Docker Hub 镜像：
 > 默认 Dockerfile 使用 DaoCloud 的 Python 基础镜像和阿里云 PyPI 源；构建时可通过 `PYTHON_IMAGE`、`PIP_INDEX_URL` 覆盖。
 
 ```bash
-docker pull xxoo520zls/telegram-media-downloader-web:3.19.2
+docker pull xxoo520zls/telegram-media-downloader-web:3.19.3
 ```
 
 国内网络可使用 1ms.run 国内加速源拉取同一个镜像：
@@ -134,7 +134,7 @@ docker pull xxoo520zls/telegram-media-downloader-web:3.19.2
 ```bash
 docker pull docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest
 docker tag docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest \
-  xxoo520zls/telegram-media-downloader-web:3.19.2
+  xxoo520zls/telegram-media-downloader-web:3.19.3
 ```
 
 也可以直接使用 Compose 构建并启动（配置中的 `image` 会同步标记本地构建结果）：
@@ -181,7 +181,7 @@ docker run -d \
   -v "$PWD/data:/data" \
   -v "$PWD/downloads:/downloads" \
   --restart unless-stopped \
-  xxoo520zls/telegram-media-downloader-web:3.19.2
+  xxoo520zls/telegram-media-downloader-web:3.19.3
 ```
 
 ## 本地开发

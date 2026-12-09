@@ -85,10 +85,12 @@
   </div>
 
   <div class="monitor-tab-pane" id="monitor-tab-history" hidden>
-    <div class="panel-heading"><div><h2>下载记录</h2><p class="muted">每页 10 条，手动刷新以查看最新结果</p></div><div class="panel-heading-actions"><button class="button button-ghost button-small" id="history-refresh" type="button">刷新记录</button><span class="tag" id="history-total">0 条</span></div></div>
+    <div class="panel-heading"><div><h2>下载记录</h2><p class="muted">每页 10 条，任务完成时自动刷新</p></div><div class="panel-heading-actions"><button class="button button-ghost button-small" id="history-refresh" type="button">刷新记录</button><span class="tag" id="history-total">0 条</span></div></div>
     <div class="history-filter-bar" role="tablist" aria-label="下载记录状态">
       <button class="history-filter active" type="button" role="tab" aria-selected="true" data-history-status="all">全部 <span id="history-count-all">0</span></button>
-      <button class="history-filter" type="button" role="tab" aria-selected="false" data-history-status="success">成功 <span id="history-count-success">0</span></button>
+      <button class="history-filter" type="button" role="tab" aria-selected="false" data-history-status="completed">已下载 <span id="history-count-completed">0</span></button>
+      <button class="history-filter" type="button" role="tab" aria-selected="false" data-history-status="skipped">已跳过 <span id="history-count-skipped">0</span></button>
+      <button class="history-filter" type="button" role="tab" aria-selected="false" data-history-status="duplicates">重复文件 <span id="history-count-duplicates">0</span></button>
       <button class="history-filter" type="button" role="tab" aria-selected="false" data-history-status="failed">失败/重试 <span id="history-count-failed">0</span></button>
     </div>
     <div class="table-wrap">
@@ -310,7 +312,9 @@ function renderSources(chats, preferredChatId) {
 let historyPage = 1;
 let historyPages = 1;
 let historyLoading = false;
+let historyReloadPending = false;
 let historyStatus = 'all';
+let lastHistorySignature = null;
 
 function mediaActionLabel(mediaType) {
   if (['video', 'video_note', 'animation', 'audio', 'voice'].includes(mediaType)) return '播放';
@@ -352,8 +356,10 @@ function renderHistory(data) {
     const errorHint = ['failed', 'skipped'].includes(item.status) && item.error
       ? `<small class="history-error" title="${TMD.escape(item.error)}">${TMD.escape(item.error)}</small>`
       : '';
+    const isDuplicate = item.status === 'skipped' && item.error_code === 'Duplicate';
+    const statusLabel = isDuplicate ? '重复文件' : (historyLabels[item.status] || item.status);
     return `<tr>
-      <td><span class="tag tag-${TMD.escape(item.status)}">${TMD.escape(historyLabels[item.status] || item.status)}</span></td>
+      <td><span class="tag tag-${TMD.escape(item.status)}">${TMD.escape(statusLabel)}</span></td>
       <td>${TMD.escape(item.chat_title)}</td>
       <td class="file-cell" title="${TMD.escape(item.file_name)}"><span class="history-file-name">${TMD.escape(fileName)}</span>${errorHint}</td>
       <td><div class="history-media-cell">${mediaPreview}</div></td>
@@ -372,7 +378,9 @@ function renderHistory(data) {
   jump.value = String(Number(data.page) || 1);
   const counts = data.counts || {};
   document.getElementById('history-count-all').textContent = counts.all ?? data.total ?? 0;
-  document.getElementById('history-count-success').textContent = counts.success ?? 0;
+  document.getElementById('history-count-completed').textContent = counts.completed ?? 0;
+  document.getElementById('history-count-skipped').textContent = counts.skipped ?? 0;
+  document.getElementById('history-count-duplicates').textContent = counts.duplicates ?? 0;
   document.getElementById('history-count-failed').textContent = counts.failed ?? 0;
   historyStatus = data.status || historyStatus;
   document.querySelectorAll('[data-history-status]').forEach((button) => {
@@ -385,7 +393,10 @@ function renderHistory(data) {
 }
 
 async function loadHistory(page = 1) {
-  if (historyLoading) return;
+  if (historyLoading) {
+    historyReloadPending = true;
+    return;
+  }
   historyLoading = true;
   document.getElementById('history-body').innerHTML = '<tr><td colspan="7" class="empty-state">正在加载下载记录…</td></tr>';
   try {
@@ -393,7 +404,13 @@ async function loadHistory(page = 1) {
   } catch (err) {
     document.getElementById('history-body').innerHTML = `<tr><td colspan="7" class="empty-state">加载失败：${TMD.escape(err.message)}</td></tr>`;
     TMD.toast(err.message, 'error');
-  } finally { historyLoading = false; }
+  } finally {
+    historyLoading = false;
+    if (historyReloadPending) {
+      historyReloadPending = false;
+      loadHistory(historyPage);
+    }
+  }
 }
 
 async function removeQueuedDownload(recordId) {
@@ -521,6 +538,20 @@ function renderStatus(data) {
   const chats = data.chats || [];
   const summary = data.summary || {};
   const percent = Math.min(100, Number(summary.percent) || 0);
+  const historySignature = [
+    summary.completed_count ?? 0,
+    summary.skipped_count ?? 0,
+    summary.failed_count ?? 0,
+    summary.retry_wait_count ?? 0,
+  ].join(':');
+  if (
+    activeMonitorTab === 'history'
+    && lastHistorySignature !== null
+    && historySignature !== lastHistorySignature
+  ) {
+    loadHistory(historyPage);
+  }
+  lastHistorySignature = historySignature;
   document.getElementById('stat-speed').textContent = formatSpeed(summary.total_speed);
   document.getElementById('stat-active').textContent = summary.active_count ?? active.length;
   document.getElementById('stat-downloaded').textContent = formatBytes(summary.total_downloaded);

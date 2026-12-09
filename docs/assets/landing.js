@@ -3,7 +3,7 @@
 
   const { useEffect, useRef, useState } = React;
   const { AnimatePresence, motion } = window.Motion || {};
-  const appVersion = document.querySelector('meta[name="app-version"]')?.content || "3.19.2";
+  const appVersion = document.querySelector('meta[name="app-version"]')?.content || "3.19.3";
   const staticMode = document.querySelector('meta[name="site-mode"]')?.content === "github-pages";
   const repoUrl = "https://github.com/cvpia/telegram-media-downloader-web";
   const workspaceHref = staticMode ? repoUrl : "/dashboard";
@@ -982,7 +982,7 @@
 
   function Deployment() {
     const composeCode = "git clone https://github.com/cvpia/telegram-media-downloader-web.git\ncd telegram-media-downloader-web\ndocker compose up -d --build";
-    const imageCode = "docker pull docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest\ndocker tag docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest xxoo520zls/telegram-media-downloader-web:3.19.2\ndocker compose up -d";
+    const imageCode = "docker pull docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest\ndocker tag docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest xxoo520zls/telegram-media-downloader-web:3.19.3\ndocker compose up -d";
 
     return (
       <section className="section deploy-section" id="deploy">
