@@ -1010,7 +1010,7 @@ class DownloaderService:
     async def _run_download_tasks(
         self, tasks: list[asyncio.Task[bool]]
     ) -> bool:
-        """Run a bounded batch to completion so every failure is recorded."""
+        """Run a bounded batch to completion without isolating user removals."""
 
         if not tasks:
             return True
@@ -1018,7 +1018,11 @@ class DownloaderService:
         succeeded = True
         for result in results:
             if isinstance(result, asyncio.CancelledError):
-                raise result
+                # remove_download() cancels one active item on purpose. Treat
+                # that as a completed user action instead of tearing down the
+                # whole monitor task or failing the rest of the batch.
+                logger.info("Download task cancelled by user")
+                continue
             if isinstance(result, Exception):
                 logger.error(
                     "Download task raised unexpectedly",
@@ -1141,6 +1145,7 @@ class DownloaderService:
                 chat_id=int(hidden_chat["id"]),
                 chat_title=str(resolved_title),
                 destination=destination,
+                client=client,
                 chat_ref=dialog_id,
             ),
             name=f"telegram-direct-download-{message_id}",
@@ -1365,6 +1370,7 @@ class DownloaderService:
         media_types: set[str],
         file_formats: dict[str, list[str]],
         channel_filter: Any,
+        client: Any | None = None,
     ) -> bool:
         tasks: list[asyncio.Task[bool]] = []
         for message in reversed(batch):
@@ -1407,6 +1413,7 @@ class DownloaderService:
                         file_name=file_name,
                         chat_id=chat["id"],
                         chat_title=chat_title,
+                        client_override=client,
                         chat_ref=chat_ref,
                         respect_control=True,
                     ),
@@ -1453,6 +1460,7 @@ class DownloaderService:
         last_message_id = int(chat["last_message_id"])
         highest_message_id = last_message_id
         batch: list[Any] = []
+        batch_failed = False
         async for message in client.get_chat_history(
             telegram_chat.id,
             min_id=last_message_id,
@@ -1474,8 +1482,12 @@ class DownloaderService:
                 media_types=media_types,
                 file_formats=file_formats,
                 channel_filter=channel_filter,
+                client=client,
             ):
-                return
+                # Every item in the batch has already persisted its own
+                # failure state. Keep scanning so one bad media item cannot
+                # block all older messages in the channel.
+                batch_failed = True
             batch.clear()
 
         if batch and not await self._process_history_batch(
@@ -1488,10 +1500,18 @@ class DownloaderService:
             media_types=media_types,
             file_formats=file_formats,
             channel_filter=channel_filter,
+            client=client,
         ):
-            return
+            batch_failed = True
         if highest_message_id > last_message_id:
+            # The high-water mark represents messages that have been examined,
+            # not only messages that downloaded successfully. Failed messages
+            # remain retryable in the database and must not be scanned forever.
             self.database.set_last_message(chat["id"], highest_message_id)
+        if batch_failed and not self.last_error:
+            self.last_error = (
+                f"频道“{title}”部分任务失败，已保留失败记录并继续扫描后续消息"
+            )
 
     async def _download_message(
         self,
@@ -1712,6 +1732,11 @@ class DownloaderService:
             except OSError:
                 return 0
 
+        client = client_override
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_tasks[record_id] = current_task
+        download_started = False
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
             duplicate = await self._find_duplicate(
@@ -1774,6 +1799,7 @@ class DownloaderService:
                     client=client,
                 )
                 return True
+            download_started = True
         except asyncio.CancelledError:
             self.database.update_download(
                 record_id,
@@ -1796,6 +1822,9 @@ class DownloaderService:
             self.last_error = f"{chat_title}: {message.id}: {final_error}"
             self._record_terminal_failure(self.last_error)
             return False
+        finally:
+            if not download_started:
+                self._active_tasks.pop(record_id, None)
 
         start_size = resumable_download_offset(partial, total_size)
         max_attempts = max(1, int(DOWNLOAD_MAX_ATTEMPTS))
@@ -1821,16 +1850,12 @@ class DownloaderService:
             "last_sample_bytes": start_size,
             "transfer_limit": self._transfer_gate.current_limit,
         }
-        current_task = asyncio.current_task()
-        if current_task is not None:
-            self._active_tasks[record_id] = current_task
         async with self._active_lock:
             self._active[record_id] = active
 
         downloaded = start_size
         last_update = 0.0
         last_persist = time.monotonic() - DOWNLOAD_PROGRESS_PERSIST_SECONDS
-        client = client_override
 
         def update_progress(force: bool = False) -> None:
             nonlocal last_update, last_persist
