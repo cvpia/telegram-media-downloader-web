@@ -87,6 +87,14 @@ class Database:
             UNIQUE(chat_id, message_id)
         );
 
+        CREATE TABLE IF NOT EXISTS download_exclusions (
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(chat_id, message_id),
+            FOREIGN KEY(chat_id) REFERENCES chats(id) ON DELETE CASCADE
+        );
+
         CREATE TABLE IF NOT EXISTS forward_rules (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             source_chat TEXT NOT NULL,
@@ -502,7 +510,6 @@ class Database:
                     error = NULL,
                     error_code = NULL,
                     next_retry_at = NULL,
-                    started_at = excluded.started_at,
                     finished_at = NULL
                 """,
                 (
@@ -590,6 +597,68 @@ class Database:
                 "SELECT * FROM downloads WHERE id = ?", (download_id,)
             ).fetchone()
         return dict(row) if row else None
+
+    def is_download_excluded(self, chat_id: int, message_id: int) -> bool:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM download_exclusions
+                WHERE chat_id = ? AND message_id = ?
+                """,
+                (chat_id, message_id),
+            ).fetchone()
+        return row is not None
+
+    def exclude_download_message(self, chat_id: int, message_id: int) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO download_exclusions(chat_id, message_id, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(chat_id, message_id) DO NOTHING
+                """,
+                (chat_id, message_id, utc_now()),
+            )
+
+    def delete_download_and_exclude(self, download_id: int) -> dict[str, Any] | None:
+        """Remove a queued record and remember the Telegram message as ignored."""
+
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM downloads WHERE id = ?", (download_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            record = dict(row)
+            connection.execute(
+                """
+                INSERT INTO download_exclusions(chat_id, message_id, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(chat_id, message_id) DO NOTHING
+                """,
+                (record["chat_id"], record["message_id"], utc_now()),
+            )
+            connection.execute("DELETE FROM downloads WHERE id = ?", (download_id,))
+        return record
+
+    def requeue_download(self, download_id: int) -> bool:
+        """Requeue one abnormal download without touching unrelated records."""
+
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE downloads
+                SET status = 'retry_wait',
+                    error = NULL,
+                    error_code = NULL,
+                    next_retry_at = NULL,
+                    attempt_count = 0,
+                    finished_at = NULL
+                WHERE id = ? AND status IN ('failed', 'retry_wait')
+                """,
+                (download_id,),
+            )
+        return cursor.rowcount > 0
 
     def resumable_downloads(self, chat_id: int) -> list[dict[str, Any]]:
         with self._lock, self._connect() as connection:

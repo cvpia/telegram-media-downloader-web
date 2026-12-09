@@ -58,6 +58,12 @@ def test_initialize_migrates_download_retry_columns(tmp_path: Path):
         columns = {
             row[1] for row in connection.execute("PRAGMA table_info(downloads)")
         }
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
     assert {
         "attempt_count",
         "error_code",
@@ -66,6 +72,7 @@ def test_initialize_migrates_download_retry_columns(tmp_path: Path):
         "content_hash",
         "duplicate_of_id",
     } <= columns
+    assert "download_exclusions" in tables
 
     record = database.get_download(1)
     assert record is not None
@@ -141,6 +148,56 @@ def test_download_history_filters_and_traffic_total(tmp_path: Path):
         statuses=("failed",),
     ) == 1
     assert database.download_traffic_bytes() == 475
+
+
+def test_deleting_download_excludes_future_scans_and_single_retry(
+    tmp_path: Path,
+):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    chat = database.upsert_chat("@exclude", "Exclude")
+    record_id = database.create_download(
+        chat["id"], "Exclude", 7, "/downloads/exclude.mp4", "video", 100
+    )
+    original = database.get_download(record_id)
+    assert original is not None
+    original_started_at = original["started_at"]
+
+    database.update_download(record_id, status="failed", error="network")
+    assert database.requeue_download(record_id)
+    retried = database.get_download(record_id)
+    assert retried is not None
+    assert retried["status"] == "retry_wait"
+    assert retried["started_at"] == original_started_at
+
+    database.create_download(
+        chat["id"], "Exclude", 7, "/downloads/exclude.mp4", "video", 100
+    )
+    restarted = database.get_download(record_id)
+    assert restarted is not None
+    assert restarted["started_at"] == original_started_at
+
+    removed = database.delete_download_and_exclude(record_id)
+    assert removed is not None
+    assert removed["id"] == record_id
+    assert database.get_download(record_id) is None
+    assert database.is_download_excluded(chat["id"], 7)
+
+    database.exclude_download_message(chat["id"], 7)
+    assert database.is_download_excluded(chat["id"], 7)
+
+
+def test_single_requeue_only_accepts_abnormal_downloads(tmp_path: Path):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    chat = database.upsert_chat("@requeue", "Requeue")
+    record_id = database.create_download(
+        chat["id"], "Requeue", 8, "/downloads/requeue.mp4", "video", 100
+    )
+
+    assert database.requeue_download(record_id) is False
+    database.update_download(record_id, status="failed", error="network")
+    assert database.requeue_download(record_id) is True
 
 
 def test_completed_download_fingerprint_lookup_ignores_duplicate_records(

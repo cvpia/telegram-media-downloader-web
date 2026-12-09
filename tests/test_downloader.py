@@ -712,7 +712,7 @@ def test_downloader_history_page_uses_offset_and_total(tmp_path: Path):
             "failed": 12,
         },
     }
-    assert calls == [(10, 20, True, None)]
+    assert calls == [(10, 20, False, None)]
 
 
 def test_downloader_history_page_filters_failed_records(tmp_path: Path):
@@ -738,13 +738,13 @@ def test_downloader_history_page_filters_failed_records(tmp_path: Path):
     assert page["total"] == 4
     assert page["counts"] == {"all": 12, "success": 8, "failed": 4}
     assert calls[0] == {
-        "terminal_only": True,
-        "statuses": ("failed",),
+        "terminal_only": False,
+        "statuses": ("failed", "retry_wait"),
     }
     assert calls[1] == (
         10,
         0,
-        {"terminal_only": True, "statuses": ("failed",)},
+        {"terminal_only": False, "statuses": ("failed", "retry_wait")},
     )
 
 
@@ -1487,3 +1487,137 @@ async def test_download_chat_stops_after_failed_batch(monkeypatch):
     assert attempted
     assert set(attempted).issubset({5, 6})
     assert last_messages == []
+
+
+def test_enabled_chats_prioritize_selected_source():
+    database = SimpleNamespace(
+        list_chats=lambda: [
+            {"id": 1, "enabled": 1, "title": "First"},
+            {"id": 2, "enabled": 1, "title": "Preferred"},
+            {"id": 3, "enabled": 0, "title": "Disabled"},
+            {"id": 4, "enabled": 1, "title": "Last"},
+        ]
+    )
+    settings = SimpleNamespace(preferred_download_chat_id=lambda: 2)
+    service = DownloaderService(database, settings, telegram=None)
+
+    assert [chat["id"] for chat in service._enabled_chats_in_priority_order()] == [
+        2,
+        1,
+        4,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_history_scan_skips_removed_messages(monkeypatch):
+    message = SimpleNamespace(
+        id=9,
+        date=None,
+        video=SimpleNamespace(file_name="removed.mp4", file_size=10),
+    )
+    database = SimpleNamespace(
+        is_download_excluded=lambda chat_id, message_id: message_id == 9,
+    )
+    service = DownloaderService(database, SimpleNamespace(), telegram=None)
+    service.state = "running"
+    attempted = []
+
+    async def fake_download(**kwargs):
+        attempted.append(kwargs["message"].id)
+        return True
+
+    monkeypatch.setattr(service, "_download_message", fake_download)
+    channel_filter = SimpleNamespace(matches=lambda _context: True)
+    result = await service._process_history_batch(
+        batch=[message],
+        chat={"id": 1},
+        chat_ref="@removed",
+        chat_title="Removed",
+        date_from=None,
+        date_to=None,
+        media_types={"video"},
+        file_formats={},
+        channel_filter=channel_filter,
+    )
+
+    assert result is True
+    assert attempted == []
+
+
+@pytest.mark.asyncio
+async def test_download_batch_waits_for_every_task_to_record_failure():
+    service = DownloaderService(SimpleNamespace(), SimpleNamespace(), telegram=None)
+    completed = []
+
+    async def successful():
+        await asyncio.sleep(0.02)
+        completed.append("success")
+        return True
+
+    async def failed():
+        await asyncio.sleep(0.01)
+        completed.append("failed")
+        return False
+
+    tasks = [
+        asyncio.create_task(successful()),
+        asyncio.create_task(failed()),
+    ]
+    assert await service._run_download_tasks(tasks) is False
+    assert set(completed) == {"success", "failed"}
+
+
+@pytest.mark.asyncio
+async def test_download_preparation_failure_creates_failed_record(
+    tmp_path: Path, monkeypatch
+):
+    updates = []
+    database = SimpleNamespace(
+        create_download=lambda *args: 71,
+        update_download=lambda download_id, **kwargs: updates.append(
+            (download_id, kwargs)
+        ),
+        is_download_excluded=lambda chat_id, message_id: False,
+    )
+    service = DownloaderService(database, SimpleNamespace(), telegram=None)
+
+    async def fail_duplicate(**_kwargs):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(service, "_find_duplicate", fail_duplicate)
+    success = await service._perform_download_message(
+        message=SimpleNamespace(id=71),
+        media=SimpleNamespace(file_id="file-71", file_size=10),
+        media_type="video",
+        file_name="video.mp4",
+        chat_id=1,
+        chat_title="Failure",
+        destination_override=tmp_path / "video.mp4",
+    )
+
+    assert success is False
+    assert updates[-1][0] == 71
+    assert updates[-1][1]["status"] == "failed"
+    assert updates[-1][1]["error_code"] == "OSError"
+    assert "下载准备失败" in updates[-1][1]["error"]
+
+
+@pytest.mark.asyncio
+async def test_remove_download_cancels_active_task():
+    database = SimpleNamespace(
+        delete_download_and_exclude=lambda download_id: {
+            "id": download_id,
+            "chat_id": 1,
+            "message_id": 9,
+        }
+    )
+    service = DownloaderService(database, SimpleNamespace(), telegram=None)
+    task = asyncio.create_task(asyncio.sleep(30))
+    service._active_tasks[9] = task
+
+    removed = await service.remove_download(9)
+    await asyncio.sleep(0)
+
+    assert removed is not None
+    assert removed["id"] == 9
+    assert task.cancelled()

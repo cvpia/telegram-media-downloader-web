@@ -354,6 +354,76 @@ def test_retry_failed_download_action(client: TestClient, monkeypatch):
     assert response.json()["requeued"] == 2
 
 
+def test_preferred_source_queue_delete_and_single_retry_api(
+    client: TestClient, monkeypatch
+):
+    token = initialize_admin(client)
+    headers = {"X-CSRF-Token": token}
+    services = client.app.state.services
+    first_chat = services.database.upsert_chat("@priority_first", "Priority First")
+    second_chat = services.database.upsert_chat("@priority_second", "Priority Second")
+
+    preferred = client.put(
+        "/api/downloads/preferred-source",
+        json={"chat_id": second_chat["id"]},
+        headers=headers,
+    )
+    assert preferred.status_code == 200, preferred.text
+    assert preferred.json()["preferred_chat_id"] == second_chat["id"]
+
+    missing = client.put(
+        "/api/downloads/preferred-source",
+        json={"chat_id": 999999},
+        headers=headers,
+    )
+    assert missing.status_code == 404
+    services.database.update_chat_metadata(first_chat["id"], enabled=False)
+    disabled = client.put(
+        "/api/downloads/preferred-source",
+        json={"chat_id": first_chat["id"]},
+        headers=headers,
+    )
+    assert disabled.status_code == 422
+    services.database.update_chat_metadata(first_chat["id"], enabled=True)
+
+    queued_id = services.database.create_download(
+        first_chat["id"], "Priority First", 101, "/tmp/queued.mp4", "video", 100
+    )
+    removed = client.delete(
+        f"/api/downloads/queue/{queued_id}",
+        headers=headers,
+    )
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["removed"]["id"] == queued_id
+    assert services.database.get_download(queued_id) is None
+    assert services.database.is_download_excluded(first_chat["id"], 101)
+
+    retried = []
+
+    async def fake_retry_download(download_id):
+        retried.append(download_id)
+        return {"state": "monitoring", "active": [], "chats": [], "requeued": 1}
+
+    monkeypatch.setattr(services.downloader, "retry_download", fake_retry_download)
+    response = client.post(
+        "/api/downloads/88/retry",
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["requeued"] == 1
+    assert retried == [88]
+
+    dashboard = client.get("/dashboard")
+    assert 'id="preferred-source"' in dashboard.text
+    assert 'id="save-preferred-source"' in dashboard.text
+    assert "优先下载来源" in dashboard.text
+    assert "Asia/Shanghai" in dashboard.text
+    assert "开始时间（北京时间）" in dashboard.text
+    assert "data-remove-download" in dashboard.text
+    assert "data-dismiss-error" in dashboard.text
+    assert "data-retry-download" in dashboard.text
+
+
 def test_authenticated_incomplete_setup_can_open_monitor(client: TestClient):
     initialize_admin(client)
     response = client.get("/dashboard")
@@ -844,11 +914,19 @@ def test_media_preview_direct_download_and_history_api(
     history = client.get("/api/downloads/history?page=1&page_size=1")
     assert history.status_code == 200, history.text
     payload = history.json()
-    assert payload["total"] == 2
-    assert payload["pages"] == 2
+    assert payload["total"] == 4
+    assert payload["pages"] == 4
     assert len(payload["items"]) == 1
-    assert downloading_id not in [item["id"] for item in payload["items"]]
-    assert retrying_id not in [item["id"] for item in payload["items"]]
+    all_history = client.get(
+        "/api/downloads/history?page=1&page_size=10&status=all"
+    ).json()
+    assert {item["id"] for item in all_history["items"]} == {
+        first_id,
+        second_id,
+        downloading_id,
+        retrying_id,
+    }
+    assert all_history["counts"] == {"all": 4, "success": 2, "failed": 1}
     success_history = client.get(
         "/api/downloads/history?page=1&page_size=10&status=success"
     )
@@ -858,7 +936,9 @@ def test_media_preview_direct_download_and_history_api(
     assert success_history.json()["total"] == 2
     assert success_history.json()["counts"]["success"] == 2
     assert all(item["available"] is True for item in success_history.json()["items"])
-    assert failed_history.json()["total"] == 0
+    assert failed_history.json()["total"] == 1
+    assert failed_history.json()["items"][0]["id"] == retrying_id
+    assert failed_history.json()["counts"]["failed"] == 1
     assert failed_history.json()["status"] == "failed"
 
     media = client.get(

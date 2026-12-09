@@ -112,6 +112,17 @@ class SettingsService:
     def max_concurrent_downloads(self) -> int:
         return int(self._get("max_concurrent_downloads", 3))
 
+    def preferred_download_chat_id(self) -> int | None:
+        value = self._get("preferred_download_chat_id")
+        try:
+            chat_id = int(value) if value is not None else 0
+        except (TypeError, ValueError):
+            return None
+        return chat_id if chat_id > 0 else None
+
+    def set_preferred_download_chat_id(self, chat_id: int | None) -> None:
+        self._set("preferred_download_chat_id", int(chat_id) if chat_id else None)
+
     def public(self) -> dict[str, Any]:
         api_id, api_hash = self.get_loader_credentials()
         return {

@@ -51,6 +51,7 @@ from app.schemas import (
     ForwardRuleCreateRequest,
     ForwardRuleUpdateRequest,
     LoginRequest,
+    PreferredDownloadChannelRequest,
     ProxySetupRequest,
     SettingsUpdate,
     TelegramCodeRequest,
@@ -802,9 +803,12 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         dependencies=[Depends(require_admin), Depends(csrf_header)],
     )
     async def delete_chat(chat_id: int, request: Request) -> dict[str, Any]:
-        deleted = service_container(request).database.delete_chat(chat_id)
+        services = service_container(request)
+        deleted = services.database.delete_chat(chat_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="频道不存在")
+        if services.settings.preferred_download_chat_id() == chat_id:
+            services.settings.set_preferred_download_chat_id(None)
         return {"ok": True}
 
     @app.get("/api/downloads/history", dependencies=[Depends(require_admin)])
@@ -819,6 +823,50 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
             page_size,
             status,
         )
+
+    @app.put(
+        "/api/downloads/preferred-source",
+        dependencies=[Depends(require_admin), Depends(csrf_header)],
+    )
+    async def set_preferred_download_source(
+        payload: PreferredDownloadChannelRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        services = service_container(request)
+        if payload.chat_id is not None:
+            chat = services.database.get_chat(payload.chat_id)
+            if chat is None:
+                raise HTTPException(status_code=404, detail="频道不存在")
+            if not chat.get("enabled"):
+                raise HTTPException(status_code=422, detail="优先下载来源必须先启用")
+        services.settings.set_preferred_download_chat_id(payload.chat_id)
+        return services.downloader.snapshot()
+
+    @app.delete(
+        "/api/downloads/queue/{download_id}",
+        dependencies=[Depends(require_admin), Depends(csrf_header)],
+    )
+    async def delete_queued_download(
+        download_id: int,
+        request: Request,
+    ) -> dict[str, Any]:
+        downloader = service_container(request).downloader
+        removed = await downloader.remove_download(download_id)
+        if removed is None:
+            raise HTTPException(status_code=404, detail="下载任务不存在")
+        result = downloader.snapshot()
+        result["removed"] = removed
+        return result
+
+    @app.post(
+        "/api/downloads/{download_id}/retry",
+        dependencies=[Depends(require_admin), Depends(csrf_header)],
+    )
+    async def retry_download(download_id: int, request: Request) -> dict[str, Any]:
+        try:
+            return await service_container(request).downloader.retry_download(download_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get(
         "/api/downloads/{download_id}/media",

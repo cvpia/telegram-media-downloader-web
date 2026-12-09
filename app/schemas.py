@@ -186,6 +186,10 @@ class ChatUpdateRequest(BaseModel):
         return value
 
 
+class PreferredDownloadChannelRequest(BaseModel):
+    chat_id: int | None = Field(default=None, ge=1)
+
+
 class TelegramMediaDownloadRequest(BaseModel):
     chat_title: str = Field(default="", max_length=256)
 
