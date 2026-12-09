@@ -142,6 +142,8 @@
 window.__TMD_BOOTSTRAP__ = {{ status|tojson }};
 const stateLabels = { stopped: '待机', running: '运行中', monitoring: '自动监控', paused: '已暂停', completed: '已完成', error: '异常' };
 const historyLabels = { downloading: '下载中', retry_wait: '等待重试', completed: '已完成', failed: '失败', skipped: '已跳过' };
+let latestDownloadStatus = null;
+let pendingControlAction = null;
 const mediaTypeLabels = { audio: '音频', document: '文档', photo: '图片', video: '视频', voice: '语音', video_note: '视频消息', animation: '动画' };
 const mediaIconPaths = {
   audio: '<path d="M9 18V6l10-2v12"></path><circle cx="6.5" cy="18" r="2.5"></circle><circle cx="16.5" cy="16" r="2.5"></circle>',
@@ -521,6 +523,7 @@ document.getElementById('save-preferred-source').addEventListener('click', async
 });
 
 function renderStatus(data) {
+  latestDownloadStatus = data;
   const state = document.getElementById('stat-state');
   state.textContent = stateLabels[data.state] || data.state;
   state.dataset.state = data.state;
@@ -529,9 +532,13 @@ function renderStatus(data) {
       ? '正在扫描下载来源'
       : data.state === 'monitoring'
         ? '本轮下载已完成，等待下一次频道检查'
-        : data.state === 'completed'
-          ? '本轮任务已全部完成'
-          : '下载服务处于待机状态'
+        : data.state === 'paused'
+          ? '下载已暂停，点击“继续”恢复'
+          : data.state === 'completed'
+            ? '本轮任务已全部完成'
+            : data.state === 'stopped'
+              ? '下载服务已停止'
+              : '下载服务处于待机状态'
   );
 
   const active = data.active || [];
@@ -584,6 +591,26 @@ function renderStatus(data) {
 
   renderActive(active);
   renderSources(chats, data.preferred_chat_id);
+  syncDownloadControls(data);
+}
+
+function syncDownloadControls(data = latestDownloadStatus) {
+  const controls = document.getElementById('download-controls');
+  if (!controls || !data) return;
+  const state = String(data.state || 'stopped');
+  const activeCount = Number(data.summary?.active_count ?? (data.active || []).length) || 0;
+  const failedCount = Number(data.summary?.failed_count ?? 0) || 0;
+  const availability = {
+    start: !['running', 'monitoring', 'paused'].includes(state) && activeCount === 0,
+    pause: ['running', 'monitoring'].includes(state) || activeCount > 0,
+    resume: ['paused', 'stopped'].includes(state),
+    stop: state !== 'stopped' || activeCount > 0,
+    retry_failed: failedCount > 0
+  };
+  controls.querySelectorAll('[data-action]').forEach((button) => {
+    const action = button.dataset.action;
+    button.disabled = pendingControlAction === action || availability[action] === false;
+  });
 }
 
 let dismissedErrorMessage = '';
@@ -593,21 +620,31 @@ document.querySelector('[data-dismiss-error]')?.addEventListener('click', () => 
   if (error) error.hidden = true;
 });
 
+const controlActionMessages = {
+  start: '下载任务已启动',
+  pause: '下载已暂停，可点击“继续”恢复',
+  resume: '下载已继续',
+  stop: '下载已停止'
+};
 document.querySelectorAll('[data-action]').forEach((button) => {
   button.addEventListener('click', async () => {
-    button.disabled = true;
+    const action = button.dataset.action;
+    pendingControlAction = action;
+    syncDownloadControls();
     try {
-      const action = button.dataset.action;
       const result = await TMD.api(`/api/downloads/${action}`, { method: 'POST' });
       renderStatus(result);
       if (action === 'retry_failed') {
         const count = Number(result.requeued || 0);
         TMD.toast(count ? `已重新排队 ${count} 个失败任务` : '没有可重试的失败任务', count ? 'success' : 'info');
       } else {
-        TMD.toast('下载状态已更新', 'success');
+        TMD.toast(controlActionMessages[action] || '下载状态已更新', 'success');
       }
     } catch (err) { TMD.toast(err.message, 'error'); }
-    finally { button.disabled = false; }
+    finally {
+      pendingControlAction = null;
+      syncDownloadControls();
+    }
   });
 });
 

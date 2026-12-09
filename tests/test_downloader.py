@@ -1641,6 +1641,164 @@ async def test_run_retries_failures_once_then_scans_channels_again(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_pause_cancels_active_download_and_keeps_partial_for_resume(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr("app.downloader.DOWNLOAD_CHUNK_SIZE", 4)
+    monkeypatch.setattr("app.downloader.DOWNLOAD_MAX_ATTEMPTS", 1)
+    destination = tmp_path / "paused.mp4"
+    partial = partial_download_path(destination)
+    updates = []
+    second_read_started = asyncio.Event()
+    release_second_read = asyncio.Event()
+
+    class FakeClient:
+        async def get_file(self, file_id, file_size, offset, limit=0):
+            if offset == 0:
+                yield b"data"
+                return
+            second_read_started.set()
+            await release_second_read.wait()
+            yield b"more"
+
+    database = SimpleNamespace(
+        create_download=lambda *args: 81,
+        update_download=lambda download_id, **kwargs: updates.append(
+            (download_id, kwargs)
+        ),
+        is_download_excluded=lambda chat_id, message_id: False,
+        list_chats=lambda: [],
+    )
+    service = DownloaderService(
+        database,
+        SimpleNamespace(download_dir=lambda: tmp_path),
+        SimpleNamespace(),
+    )
+    monkeypatch.setattr("app.downloader.FileId.decode", lambda file_id: file_id)
+    service.state = "running"
+
+    task = asyncio.create_task(
+        service._perform_download_message(
+            message=SimpleNamespace(id=81),
+            media=SimpleNamespace(
+                file_id="file-81", file_size=8, file_unique_id="unique-81"
+            ),
+            media_type="video",
+            file_name="paused.mp4",
+            chat_id=1,
+            chat_title="Paused",
+            destination_override=destination,
+            client_override=FakeClient(),
+            chat_ref="@paused",
+        )
+    )
+    await asyncio.wait_for(second_read_started.wait(), timeout=1)
+
+    result = await service.pause()
+
+    assert result["state"] == "paused"
+    assert task.cancelled()
+    assert partial.read_bytes() == b"data"
+    assert updates[-1][1]["status"] == "retry_wait"
+    assert updates[-1][1]["error_code"] == "Cancelled"
+
+
+@pytest.mark.asyncio
+async def test_start_pause_resume_and_stop_control_monitor_task(
+    tmp_path: Path, monkeypatch
+):
+    chat = {"id": 1, "title": "Demo", "enabled": 1}
+    database = SimpleNamespace(list_chats=lambda: [chat])
+    settings = SimpleNamespace(
+        telegram_connected=True,
+        download_dir=lambda: tmp_path,
+    )
+    service = DownloaderService(database, settings, telegram=None)
+    blocker = asyncio.Event()
+
+    async def fake_run():
+        await blocker.wait()
+
+    monkeypatch.setattr(service, "_run", fake_run)
+
+    started = await service.start()
+    first_task = service._task
+    assert started["state"] == "running"
+    assert first_task is not None and not first_task.done()
+
+    paused = await service.pause()
+    assert paused["state"] == "paused"
+    assert first_task.cancelled()
+
+    resumed = await service.resume()
+    second_task = service._task
+    assert resumed["state"] == "running"
+    assert second_task is not None and second_task is not first_task
+    assert not second_task.done()
+
+    stopped = await service.stop()
+    assert stopped["state"] == "stopped"
+    assert second_task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_direct_download_tasks(tmp_path: Path):
+    service = DownloaderService(
+        SimpleNamespace(list_chats=lambda: []),
+        SimpleNamespace(download_dir=lambda: tmp_path),
+        telegram=None,
+    )
+    direct_started = asyncio.Event()
+
+    async def direct_download():
+        direct_started.set()
+        await asyncio.Event().wait()
+
+    direct_task = asyncio.create_task(direct_download())
+    service._direct_tasks.add(direct_task)
+    direct_task.add_done_callback(service._direct_tasks.discard)
+    await asyncio.wait_for(direct_started.wait(), timeout=1)
+
+    result = await service.stop()
+
+    assert result["state"] == "stopped"
+    assert direct_task.cancelled()
+    assert direct_task not in service._direct_tasks
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_starts_downloader_from_paused_state(
+    tmp_path: Path, monkeypatch
+):
+    chat = {"id": 1, "title": "Demo", "enabled": 1}
+    requeue_calls = []
+    database = SimpleNamespace(
+        list_chats=lambda: [chat],
+        requeue_failed_downloads=lambda limit: requeue_calls.append(limit) or 3,
+    )
+    settings = SimpleNamespace(
+        telegram_connected=True,
+        download_dir=lambda: tmp_path,
+    )
+    service = DownloaderService(database, settings, telegram=None)
+    service.state = "paused"
+    blocker = asyncio.Event()
+
+    async def fake_run():
+        await blocker.wait()
+
+    monkeypatch.setattr(service, "_run", fake_run)
+
+    result = await service.retry_failed()
+
+    assert result["state"] == "running"
+    assert result["requeued"] == 3
+    assert requeue_calls == [100]
+    assert service._task is not None and not service._task.done()
+    await service.stop()
+
+
+@pytest.mark.asyncio
 async def test_run_does_not_retry_failed_downloads_after_pause(monkeypatch):
     chat = {"id": 1, "title": "Demo", "enabled": 1}
     requeue_limits = []

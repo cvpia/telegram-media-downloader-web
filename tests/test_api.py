@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.bot_service import BotService
@@ -354,6 +355,26 @@ def test_retry_failed_download_action(client: TestClient, monkeypatch):
     assert response.json()["requeued"] == 2
 
 
+@pytest.mark.parametrize(
+    "action",
+    ["start", "pause", "resume", "stop", "retry_failed"],
+)
+def test_download_control_actions_dispatch(client: TestClient, monkeypatch, action):
+    token = initialize_admin(client)
+    downloader = client.app.state.services.downloader
+
+    async def fake_action():
+        return {"state": action, "active": [], "chats": []}
+
+    monkeypatch.setattr(downloader, action, fake_action)
+    response = client.post(
+        f"/api/downloads/{action}", headers={"X-CSRF-Token": token}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == action
+
+
 def test_preferred_source_queue_delete_and_single_retry_api(
     client: TestClient, monkeypatch
 ):
@@ -544,7 +565,13 @@ def test_dashboard_monitoring_page_and_edit_wizard(client: TestClient, monkeypat
     assert f'<script src="/static/app.js?v={APP_VERSION}"></script>' in dashboard.text
     assert f'<script src="/static/app.js?v={APP_VERSION}" defer></script>' not in dashboard.text
     assert "window.__TMD_BOOTSTRAP__" in dashboard.text
+    assert 'data-action="start"' in dashboard.text
+    assert 'data-action="pause"' in dashboard.text
+    assert 'data-action="resume"' in dashboard.text
+    assert 'data-action="stop"' in dashboard.text
     assert 'data-action="retry_failed"' in dashboard.text
+    assert "function syncDownloadControls" in dashboard.text
+    assert "pendingControlAction" in dashboard.text
     assert "TMD.api('/api/downloads/status')" not in dashboard.text
     assert "当前总下载速度" in dashboard.text
     assert "存储资源" in dashboard.text

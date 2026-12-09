@@ -855,8 +855,35 @@ class DownloaderService:
             "total": library["total"],
         }
 
+    def _has_download_activity(self) -> bool:
+        return bool(
+            (self._task is not None and not self._task.done())
+            or any(not task.done() for task in self._active_tasks.values())
+            or any(not task.done() for task in self._direct_tasks)
+        )
+
+    async def _cancel_download_activity(self) -> None:
+        """Cancel monitor, channel, and direct downloads as one control action."""
+
+        current = asyncio.current_task()
+        tasks = {
+            task
+            for task in (
+                self._task,
+                *self._active_tasks.values(),
+                *self._direct_tasks,
+            )
+            if task is not None and task is not current and not task.done()
+        }
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def start(self) -> dict[str, Any]:
         if self._task and not self._task.done():
+            if self.state in {"paused", "stopped"}:
+                self.state = "running"
             return self.snapshot()
         if not self.settings.telegram_connected:
             raise ValueError("请先完成 Telegram 登录")
@@ -871,8 +898,14 @@ class DownloaderService:
         return self.snapshot()
 
     async def pause(self) -> dict[str, Any]:
-        if self.state in {"running", "monitoring"}:
+        if (
+            self.state in {"running", "monitoring", "paused"}
+            or self._has_download_activity()
+        ):
             self.state = "paused"
+            self.current_chat = None
+            self.next_scan_at = None
+            await self._cancel_download_activity()
         return self.snapshot()
 
     async def resume(self) -> dict[str, Any]:
@@ -895,6 +928,8 @@ class DownloaderService:
             result["requeued"] = 0
             return result
         if self._task and not self._task.done():
+            if self.state == "paused":
+                self.state = "running"
             result = self.snapshot()
             result["requeued"] = requeued
             return result
@@ -909,6 +944,8 @@ class DownloaderService:
         if not callable(requeue) or not requeue(int(download_id)):
             raise ValueError("该下载记录当前不可重试")
         if self._task and not self._task.done():
+            if self.state == "paused":
+                self.state = "running"
             result = self.snapshot()
             result["requeued"] = 1
             return result
@@ -935,14 +972,9 @@ class DownloaderService:
 
     async def stop(self) -> dict[str, Any]:
         self.state = "stopped"
-        self.next_scan_at = None
-        if self._task and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
         self.current_chat = None
+        self.next_scan_at = None
+        await self._cancel_download_activity()
         return self.snapshot()
 
     async def close(self) -> None:
@@ -1122,7 +1154,6 @@ class DownloaderService:
         finally:
             self.current_chat = None
             self.next_scan_at = None
-            self._active.clear()
 
     async def _download_chats(
         self,
