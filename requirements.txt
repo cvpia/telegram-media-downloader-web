@@ -6,6 +6,7 @@ pydantic==2.10.5
 PyYAML==6.0.2
 cryptography==44.0.0
 itsdangerous==2.2.0
+imageio-ffmpeg==0.6.0
 httpx[socks]==0.28.1
 https://github.com/tangyoha/pyrogram/archive/refs/heads/patch.zip
 pyTgCrypto==1.2.12

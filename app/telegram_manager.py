@@ -7,6 +7,7 @@ import logging
 import mimetypes
 import re
 import secrets
+import subprocess
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -735,7 +736,17 @@ class TelegramManager:
             )
         except OSError:
             return None
-        return next((path for path in matches if path.is_file()), None)
+        for path in matches:
+            try:
+                if (
+                    path.is_file()
+                    and ".part." not in path.name
+                    and path.stat().st_size > 0
+                ):
+                    return path
+            except OSError:
+                continue
+        return None
 
     async def cache_message_thumbnail(
         self,
@@ -778,6 +789,95 @@ class TelegramManager:
                     raise RuntimeError("Telegram 缩略图缓存下载失败")
                 temporary.replace(target)
         return target
+
+    @staticmethod
+    def _ffmpeg_executable() -> str:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+
+    def generate_video_thumbnail(
+        self,
+        dialog_id: str,
+        message_id: int,
+        source_path: Path,
+    ) -> Path | None:
+        """Generate and cache a poster frame from the downloaded video."""
+
+        message_id = int(message_id)
+        if message_id <= 0 or not source_path.is_file():
+            return None
+        cached = self.get_cached_message_thumbnail_file(dialog_id, message_id)
+        if cached is not None:
+            return cached
+
+        cache_dir = self._thumbnail_cache_directory(self.session_dir, dialog_id)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        target = cache_dir / f"{message_id}-local.jpg"
+        temporary = cache_dir / f"{message_id}-local.part.jpg"
+
+        def render(seek_seconds: str) -> bool:
+            command = [
+                self._ffmpeg_executable(),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-ss",
+                seek_seconds,
+                "-i",
+                str(source_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=640:360:force_original_aspect_ratio=decrease",
+                "-q:v",
+                "3",
+                str(temporary),
+            ]
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                logger.warning(
+                    "Unable to generate thumbnail for message %s",
+                    message_id,
+                    exc_info=True,
+                )
+                return False
+            if (
+                result.returncode != 0
+                or not temporary.is_file()
+                or temporary.stat().st_size <= 0
+            ):
+                logger.info(
+                    "ffmpeg could not render a thumbnail for message %s: %s",
+                    message_id,
+                    str(getattr(result, "stderr", "") or "")[-500:].strip(),
+                )
+                temporary.unlink(missing_ok=True)
+                return False
+            return True
+
+        try:
+            if render("0.5") or render("0"):
+                temporary.replace(target)
+                return target
+        except Exception:
+            logger.warning(
+                "Unable to cache generated thumbnail for message %s",
+                message_id,
+                exc_info=True,
+            )
+        finally:
+            temporary.unlink(missing_ok=True)
+        return None
 
     async def get_message_media_stream(
         self, dialog_id: str, message_id: int

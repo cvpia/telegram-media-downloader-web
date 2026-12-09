@@ -525,6 +525,43 @@ async def test_get_message_thumbnail_file_uses_cache_without_network(
     assert media_type == "image/jpeg"
 
 
+def test_generate_video_thumbnail_uses_ffmpeg_and_caches(tmp_path, monkeypatch):
+    manager = TelegramManager(settings=None, session_dir=tmp_path)
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"video-content")
+    cache_dir = tmp_path / "thumbnail_cache" / "-100123"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "44-local.jpg").write_bytes(b"")
+    (cache_dir / "44-local.part.jpg").write_bytes(b"")
+    commands = []
+
+    class Result:
+        returncode = 0
+        stderr = ""
+
+    def fake_run(command, **kwargs):
+        commands.append((command, kwargs))
+        Path(command[-1]).write_bytes(b"generated-thumbnail")
+        return Result()
+
+    monkeypatch.setattr(manager, "_ffmpeg_executable", lambda: "ffmpeg")
+    monkeypatch.setattr("app.telegram_manager.subprocess.run", fake_run)
+
+    path = manager.generate_video_thumbnail("-100123", 44, source)
+    cached = manager.generate_video_thumbnail("-100123", 44, source)
+
+    assert path is not None
+    assert path.read_bytes() == b"generated-thumbnail"
+    assert path.name == "44-local.jpg"
+    assert cached == path
+    assert len(commands) == 1
+    command, options = commands[0]
+    assert command[0] == "ffmpeg"
+    assert str(source) in command
+    assert "scale=640:360:force_original_aspect_ratio=decrease" in command
+    assert options["timeout"] == 20
+
+
 @pytest.mark.asyncio
 async def test_get_message_media_file_caches_video(tmp_path, monkeypatch):
     manager = TelegramManager(settings=None, session_dir=tmp_path)

@@ -1053,6 +1053,7 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
                 previous_page=library["previous_page"],
                 next_page=library["next_page"],
                 selected_channel_id=library["selected_chat_id"],
+                library_revision=services.downloader.library_revision,
                 telegram_connected=services.settings.telegram_connected,
             ),
         )

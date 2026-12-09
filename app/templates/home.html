@@ -2,7 +2,7 @@
 {% block title %}视频首页 · {{ app_name }}{% endblock %}
 {% block content %}
 {% set channel_filter = ('&channel=' ~ selected_channel_id) if selected_channel_id else '' %}
-<section class="library-hero">
+<section class="library-hero" id="video-library" data-library-revision="{{ library_revision }}">
   <div class="library-hero-copy">
     <div class="eyebrow">VIDEO LIBRARY</div>
     <h1>已下载视频</h1>
@@ -113,5 +113,58 @@ document.addEventListener('click', (event) => {
   if (!button) return;
   TMD.openVideo(button.dataset.mediaUrl, button.dataset.mediaTitle || '视频播放', '本地视频 · 支持拖动进度');
 });
+
+(() => {
+  const library = document.getElementById('video-library');
+  if (!library || typeof EventSource === 'undefined') return;
+  const pageRevision = String(library.dataset.libraryRevision || '0');
+  const videoDialog = document.getElementById('video-dialog');
+  let source = null;
+  let reconnectTimer = null;
+  let reconnectDelay = 3000;
+  let refreshPending = false;
+
+  const reloadForCompletedDownload = () => {
+    if (document.hidden || videoDialog?.open) {
+      refreshPending = true;
+      return;
+    }
+    window.location.reload();
+  };
+
+  const connect = () => {
+    if (source) source.close();
+    window.clearTimeout(reconnectTimer);
+    source = new EventSource('/api/events');
+    source.onopen = () => { reconnectDelay = 3000; };
+    source.onmessage = (event) => {
+      try {
+        const revision = Number(JSON.parse(event.data).library_revision);
+        if (Number.isFinite(revision) && String(revision) !== pageRevision) {
+          refreshPending = true;
+          reloadForCompletedDownload();
+        }
+      } catch (_) {}
+    };
+    source.onerror = () => {
+      source?.close();
+      reconnectTimer = window.setTimeout(connect, reconnectDelay);
+      reconnectDelay = Math.min(Math.round(reconnectDelay * 1.6), 15000);
+    };
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && refreshPending) reloadForCompletedDownload();
+  });
+  videoDialog?.addEventListener('close', () => {
+    if (refreshPending) reloadForCompletedDownload();
+  });
+  window.addEventListener('pagehide', () => {
+    window.clearTimeout(reconnectTimer);
+    source?.close();
+    source = null;
+  });
+  connect();
+})();
 </script>
 {% endblock %}

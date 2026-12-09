@@ -35,6 +35,12 @@ def test_docker_test_stage_includes_release_fixtures() -> None:
     )
 
 
+def test_runtime_bundles_ffmpeg_for_local_thumbnails() -> None:
+    requirements = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8")
+
+    assert "imageio-ffmpeg==0.6.0" in requirements
+
+
 def test_release_version_is_consistent_across_distribution_metadata() -> None:
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")

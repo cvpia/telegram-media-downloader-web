@@ -336,6 +336,7 @@ class DownloaderService:
         self._priority_download_waiters = 0
         self._direct_tasks: set[asyncio.Task[None]] = set()
         self._thumbnail_cache_tasks: dict[tuple[str, int], asyncio.Task[None]] = {}
+        self._library_revision = 0
         self._consecutive_terminal_failures = 0
         self._resource_cache: dict[str, Any] | None = None
         self._resource_cache_at = 0.0
@@ -344,6 +345,10 @@ class DownloaderService:
         self._transfer_gate = AdaptiveTransferGate(
             self._configured_concurrency_limit
         )
+
+    @property
+    def library_revision(self) -> int:
+        return self._library_revision
 
     def _preferred_chat_id(self) -> int | None:
         getter = getattr(self.settings, "preferred_download_chat_id", None)
@@ -461,6 +466,7 @@ class DownloaderService:
         )
         return {
             "state": self.state,
+            "library_revision": self._library_revision,
             "current_chat": self.current_chat,
             "last_error": self.last_error,
             "next_scan_at": self.next_scan_at,
@@ -1727,27 +1733,76 @@ class DownloaderService:
         chat_ref: int | str | None,
         message: Any,
         client: Any | None,
+        media_path: Path | None,
+        media_type: str,
     ) -> None:
         if chat_ref is None or self.telegram is None:
             return
+        message_id = int(getattr(message, "id", 0) or 0)
+        cached = False
         cache_thumbnail = getattr(self.telegram, "cache_message_thumbnail", None)
-        if not callable(cache_thumbnail):
+        if callable(cache_thumbnail):
+            try:
+                cached_path = await asyncio.wait_for(
+                    cache_thumbnail(str(chat_ref), message, client=client),
+                    timeout=12.0,
+                )
+                cached = cached_path is not None
+            except asyncio.CancelledError:
+                # The media and database record are already complete at this
+                # point; a stop request must not turn that into a retry record.
+                return
+            except Exception:
+                logger.warning(
+                    "Unable to cache Telegram thumbnail for message %s",
+                    message_id or "unknown",
+                    exc_info=True,
+                )
+        if cached or media_type not in {"video", "video_note", "animation"}:
+            return
+        generator = getattr(self.telegram, "generate_video_thumbnail", None)
+        if not callable(generator) or media_path is None:
             return
         try:
             await asyncio.wait_for(
-                cache_thumbnail(str(chat_ref), message, client=client),
-                timeout=12.0,
+                asyncio.to_thread(
+                    generator,
+                    str(chat_ref),
+                    message_id,
+                    media_path,
+                ),
+                timeout=25.0,
             )
         except asyncio.CancelledError:
-            # The media and database record are already complete at this
-            # point; a stop request must not turn that into a retry record.
             return
         except Exception:
             logger.warning(
-                "Unable to cache thumbnail for message %s",
-                getattr(message, "id", "unknown"),
+                "Unable to generate thumbnail for downloaded message %s",
+                message_id or "unknown",
                 exc_info=True,
             )
+
+    async def _finalize_successful_download(
+        self,
+        *,
+        chat_ref: int | str | None,
+        message: Any,
+        client: Any | None,
+        media_path: Path | None,
+        media_type: str,
+    ) -> None:
+        try:
+            await self._cache_message_thumbnail(
+                chat_ref=chat_ref,
+                message=message,
+                client=client,
+                media_path=media_path,
+                media_type=media_type,
+            )
+        finally:
+            # Homepage SSE clients reload only after the cache attempt so the
+            # newly completed card can render its thumbnail immediately.
+            self._library_revision += 1
 
     async def _perform_download_message(
         self,
@@ -1828,10 +1883,12 @@ class DownloaderService:
                     next_retry_at=None,
                 )
                 self._record_terminal_success()
-                await self._cache_message_thumbnail(
+                await self._finalize_successful_download(
                     chat_ref=chat_ref,
                     message=message,
                     client=client,
+                    media_path=destination,
+                    media_type=media_type,
                 )
                 return True
 
@@ -1856,10 +1913,12 @@ class DownloaderService:
                     next_retry_at=None,
                 )
                 self._record_terminal_success()
-                await self._cache_message_thumbnail(
+                await self._finalize_successful_download(
                     chat_ref=chat_ref,
                     message=message,
                     client=client,
+                    media_path=destination,
+                    media_type=media_type,
                 )
                 return True
             download_started = True
@@ -2124,10 +2183,12 @@ class DownloaderService:
                             content_hash=content_hash,
                         )
                     self._record_terminal_success()
-                    await self._cache_message_thumbnail(
+                    await self._finalize_successful_download(
                         chat_ref=chat_ref,
                         message=message,
                         client=client,
+                        media_path=destination,
+                        media_type=media_type,
                     )
                     return True
                 except asyncio.CancelledError:

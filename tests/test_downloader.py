@@ -942,6 +942,39 @@ async def test_successful_download_appears_in_completed_history(tmp_path: Path, 
     assert page["items"][0]["message_id"] == 21
     assert page["items"][0]["status"] == "completed"
     assert page["items"][0]["available"] is True
+    assert service.library_revision == 1
+
+
+@pytest.mark.asyncio
+async def test_completed_video_generates_cached_thumbnail(tmp_path):
+    destination = tmp_path / "clip.mp4"
+    destination.write_bytes(b"video")
+    generated = []
+
+    class FakeTelegram:
+        async def cache_message_thumbnail(self, dialog_id, message, *, client=None):
+            return None
+
+        def generate_video_thumbnail(self, dialog_id, message_id, source_path):
+            generated.append((dialog_id, message_id, source_path))
+            return tmp_path / "cached.jpg"
+
+    service = DownloaderService(
+        SimpleNamespace(),
+        SimpleNamespace(),
+        FakeTelegram(),
+    )
+
+    await service._finalize_successful_download(
+        chat_ref="-100123",
+        message=SimpleNamespace(id=45),
+        client=object(),
+        media_path=destination,
+        media_type="video",
+    )
+
+    assert generated == [("-100123", 45, destination)]
+    assert service.library_revision == 1
 
 
 @pytest.mark.asyncio

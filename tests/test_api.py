@@ -1007,6 +1007,9 @@ def test_media_preview_direct_download_and_history_api(
     assert f"/api/downloads/{first_id}/thumbnail?cached=1" in home.text
     assert "thumbnailRetryDelays" in home.text
     assert "_thumbnail_retry" in home.text
+    assert f'data-library-revision="{services.downloader.library_revision}"' in home.text
+    assert "new EventSource('/api/events')" in home.text
+    assert "reloadForCompletedDownload" in home.text
     assert 'id="library-page-jump"' in home.text
     assert "downloading" not in home.text
 
