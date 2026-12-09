@@ -1044,6 +1044,134 @@ async def test_duplicate_unique_file_skips_without_network_request(
 
 
 @pytest.mark.asyncio
+async def test_deleted_completed_file_blocks_same_message_redownload(
+    tmp_path: Path,
+):
+    payload = b"already-downloaded-video"
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    chat = database.upsert_chat("@same-message", "Same Message")
+    destination = tmp_path / "Same Message" / "same.mp4"
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(payload)
+    record_id = database.create_download(
+        chat["id"],
+        "Same Message",
+        40,
+        str(destination),
+        "video",
+        len(payload),
+        "same-message-unique-id",
+    )
+    database.update_download(
+        record_id,
+        status="completed",
+        downloaded_size=len(payload),
+        content_hash=file_sha256(destination),
+    )
+    original = database.get_download(record_id)
+    destination.unlink()
+
+    async def unexpected_client():
+        raise AssertionError("a terminal download must not contact Telegram again")
+
+    service = DownloaderService(
+        database,
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            max_concurrent_downloads=lambda: 2,
+        ),
+        SimpleNamespace(get_client=unexpected_client),
+    )
+
+    success = await service._perform_download_message(
+        message=SimpleNamespace(id=40),
+        media=SimpleNamespace(
+            file_id="same-message-file",
+            file_unique_id="same-message-unique-id",
+            file_size=len(payload),
+        ),
+        media_type="video",
+        file_name="same.mp4",
+        chat_id=chat["id"],
+        chat_title="Same Message",
+        destination_override=destination,
+    )
+
+    current = database.get_download(record_id)
+    assert success is True
+    assert not destination.exists()
+    assert original is not None
+    assert current is not None
+    assert current["id"] == record_id
+    assert current["status"] == "completed"
+    assert current["started_at"] == original["started_at"]
+    assert current["content_hash"] == original["content_hash"]
+
+
+@pytest.mark.asyncio
+async def test_deleted_source_file_still_blocks_cross_channel_duplicate(
+    tmp_path: Path,
+):
+    payload = b"deleted-duplicate-source"
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    first_chat = database.upsert_chat("@first-deleted", "First Deleted")
+    second_chat = database.upsert_chat("@second-deleted", "Second Deleted")
+    first_file = tmp_path / "First Deleted" / "source.mp4"
+    first_file.parent.mkdir(parents=True)
+    first_file.write_bytes(payload)
+    first_id = database.create_download(
+        first_chat["id"],
+        "First Deleted",
+        1,
+        str(first_file),
+        "video",
+        len(payload),
+        "deleted-source-unique-id",
+    )
+    database.update_download(
+        first_id,
+        status="completed",
+        downloaded_size=len(payload),
+        content_hash=file_sha256(first_file),
+    )
+    first_file.unlink()
+
+    service = DownloaderService(
+        database,
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            max_concurrent_downloads=lambda: 2,
+        ),
+        SimpleNamespace(get_client=lambda: _async_value(object())),
+    )
+    destination = tmp_path / "Second Deleted" / "duplicate.mp4"
+
+    success = await service._perform_download_message(
+        message=SimpleNamespace(id=2),
+        media=SimpleNamespace(
+            file_id="duplicate-file",
+            file_unique_id="deleted-source-unique-id",
+            file_size=len(payload),
+        ),
+        media_type="video",
+        file_name="duplicate.mp4",
+        chat_id=second_chat["id"],
+        chat_title="Second Deleted",
+        destination_override=destination,
+    )
+
+    record = database.get_download_by_message(second_chat["id"], 2)
+    assert success is True
+    assert not destination.exists()
+    assert record is not None
+    assert record["status"] == "skipped"
+    assert record["error_code"] == "Duplicate"
+    assert record["duplicate_of_id"] == first_id
+
+
+@pytest.mark.asyncio
 async def test_concurrent_same_unique_file_downloads_only_once(
     tmp_path: Path, monkeypatch
 ):
@@ -1517,6 +1645,53 @@ async def test_start_direct_download_reuses_already_fetched_client(
     assert calls == ["get_client"]
     assert captured["client"] is client
     assert captured["message"] is message
+
+
+@pytest.mark.asyncio
+async def test_start_direct_download_reports_terminal_duplicate(
+    tmp_path: Path, monkeypatch
+):
+    message = SimpleNamespace(
+        id=90,
+        date=datetime(2025, 1, 1, tzinfo=UTC),
+        chat=SimpleNamespace(id=-100123, title="Direct Duplicate"),
+        caption="",
+        text="",
+        audio=None,
+        document=None,
+        photo=None,
+        video=SimpleNamespace(file_name="duplicate.mp4", file_size=10),
+        voice=None,
+        video_note=None,
+        animation=None,
+    )
+    client = SimpleNamespace(
+        get_messages=lambda dialog_id, message_ids: _async_value(message)
+    )
+    database = SimpleNamespace(
+        ensure_download_chat=lambda chat_ref, title: {"id": 6},
+        get_download_by_message=lambda chat_id, message_id: {
+            "id": 51,
+            "status": "completed",
+        },
+    )
+    service = DownloaderService(
+        database,
+        SimpleNamespace(download_dir=lambda: tmp_path),
+        SimpleNamespace(get_client=lambda: _async_value(client)),
+    )
+
+    async def unexpected_direct_download(**kwargs):
+        raise AssertionError("terminal history must not enqueue another transfer")
+
+    monkeypatch.setattr(service, "_run_direct_download", unexpected_direct_download)
+
+    result = await service.start_direct_download("-100123", 90)
+
+    assert result["status"] == "duplicate"
+    assert result["duplicate"] is True
+    assert result["existing_download_id"] == 51
+    assert not service._direct_tasks
 
 
 @pytest.mark.asyncio

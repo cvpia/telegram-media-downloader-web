@@ -729,8 +729,13 @@ document.getElementById('dialog-messages').addEventListener('click', async (even
       method: 'POST',
       body: { chat_title: activeDialog.title }
     });
-    TMD.toast(`已加入下载：${result.chat_title}/${result.file_name}`, 'success');
-    button.textContent = '已加入下载';
+    if (result.status === 'duplicate') {
+      TMD.toast('该消息已下载过，已跳过重复下载', 'success');
+      button.textContent = '已下载过';
+    } else {
+      TMD.toast(`已加入下载：${result.chat_title}/${result.file_name}`, 'success');
+      button.textContent = '已加入下载';
+    }
   } catch (err) {
     button.disabled = false;
     button.textContent = '保存到 downloads/群名';

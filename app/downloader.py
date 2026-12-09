@@ -596,8 +596,21 @@ class DownloaderService:
         path = self._local_file_path(record)
         return bool(path and path.is_file())
 
+    def _finished_download_for_message(
+        self, chat_id: int, message_id: int
+    ) -> dict[str, Any] | None:
+        """Return a terminal history record even when its local file was deleted."""
+
+        getter = getattr(self.database, "get_download_by_message", None)
+        if not callable(getter):
+            return None
+        record = getter(int(chat_id), int(message_id))
+        if record is not None and record.get("status") in {"completed", "skipped"}:
+            return record
+        return None
+
     def _duplicate_source(self, record: dict[str, Any]) -> dict[str, Any] | None:
-        """Resolve a duplicate alias back to the record that owns the local file."""
+        """Resolve a historical record to its durable duplicate identity."""
 
         if self._is_local_file_available(record):
             return record
@@ -605,8 +618,13 @@ class DownloaderService:
         getter = getattr(self.database, "get_download", None)
         if duplicate_of_id and callable(getter):
             source = getter(int(duplicate_of_id))
-            if source is not None and self._is_local_file_available(source):
+            if source is not None and source.get("status") in {"completed", "skipped"}:
                 return source
+        if record.get("status") in {"completed", "skipped"}:
+            # Fingerprints remain authoritative after a user deletes the local
+            # file. Otherwise the next scan/download would recreate the same
+            # file and defeat duplicate detection.
+            return record
         return None
 
     async def _find_duplicate(
@@ -617,7 +635,7 @@ class DownloaderService:
         content_hash: str | None = None,
         exclude_id: int,
     ) -> dict[str, Any] | None:
-        """Find an existing local file with the same Telegram ID or content hash."""
+        """Find a historical download with the same Telegram ID or content hash."""
 
         finder = getattr(self.database, "completed_downloads_matching", None)
         if not callable(finder):
@@ -658,11 +676,11 @@ class DownloaderService:
             source = self._duplicate_source(candidate)
             if source is None:
                 continue
-            path = self._local_file_path(source)
-            if path is None:
-                continue
             candidate_hash = str(source.get("content_hash") or "")
             if not candidate_hash:
+                path = self._local_file_path(source)
+                if path is None:
+                    continue
                 try:
                     candidate_hash = await asyncio.to_thread(file_sha256, path)
                 except OSError:
@@ -1227,6 +1245,23 @@ class DownloaderService:
             message,
             file_name,
         )
+        existing = self._finished_download_for_message(
+            int(hidden_chat["id"]), int(message_id)
+        )
+        if existing is not None:
+            return {
+                "ok": True,
+                "status": "duplicate",
+                "duplicate": True,
+                "existing_download_id": int(existing["id"]),
+                "message_id": message_id,
+                "media_type": media_type,
+                "chat_title": str(resolved_title),
+                "file_name": destination.name,
+                "relative_path": str(
+                    destination.relative_to(self.settings.download_dir())
+                ),
+            }
         task = asyncio.create_task(
             self._run_direct_download(
                 message=message,
@@ -1852,6 +1887,9 @@ class DownloaderService:
     ) -> bool:
         is_excluded = getattr(self.database, "is_download_excluded", None)
         if callable(is_excluded) and is_excluded(chat_id, message.id):
+            return True
+        if self._finished_download_for_message(chat_id, message.id) is not None:
+            self._record_terminal_success()
             return True
         destination = destination_override or build_destination(
             self.settings.download_dir(),

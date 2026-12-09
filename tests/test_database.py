@@ -243,6 +243,23 @@ def test_single_requeue_only_accepts_abnormal_downloads(tmp_path: Path):
     assert database.requeue_download(record_id) is True
 
 
+def test_get_download_by_message_preserves_terminal_history(tmp_path: Path):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    chat = database.upsert_chat("@history", "History")
+    record_id = database.create_download(
+        chat["id"], "History", 11, "/downloads/history.mp4", "video", 100
+    )
+    database.update_download(record_id, status="completed", downloaded_size=100)
+
+    record = database.get_download_by_message(chat["id"], 11)
+
+    assert record is not None
+    assert record["id"] == record_id
+    assert record["status"] == "completed"
+    assert database.get_download_by_message(chat["id"], 12) is None
+
+
 def test_completed_download_fingerprint_lookup_ignores_duplicate_records(
     tmp_path: Path,
 ):

@@ -598,6 +598,19 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
+    def get_download_by_message(
+        self, chat_id: int, message_id: int
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM downloads
+                WHERE chat_id = ? AND message_id = ?
+                """,
+                (chat_id, message_id),
+            ).fetchone()
+        return dict(row) if row else None
+
     def is_download_excluded(self, chat_id: int, message_id: int) -> bool:
         with self._lock, self._connect() as connection:
             row = connection.execute(
