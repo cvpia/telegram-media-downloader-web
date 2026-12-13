@@ -691,7 +691,11 @@ def test_dashboard_monitoring_page_and_edit_wizard(client: TestClient, monkeypat
     assert 'data-action="stop"' in dashboard.text
     assert 'data-action="retry_failed"' in dashboard.text
     assert "启动自动监控" in dashboard.text
-    assert "当前队列" in dashboard.text
+    assert 'data-monitor-tab="transferring"' in dashboard.text
+    assert 'data-monitor-tab="queue"' in dashboard.text
+    assert "正在下载" in dashboard.text
+    assert "下载队列" in dashboard.text
+    assert 'id="stat-queued"' in dashboard.text
     assert "data-play-telegram" in dashboard.text
     assert "check-channels-now" in dashboard.text
     assert "function syncDownloadControls" in dashboard.text
@@ -730,7 +734,7 @@ def test_dashboard_monitoring_page_and_edit_wizard(client: TestClient, monkeypat
     assert 'href="/home"' in dashboard.text
     assert "${TMD.escape(item.media_type)}</span>" not in dashboard.text
     assert "displayFileName" in dashboard.text
-    assert "等待 Telegram" in dashboard.text
+    assert "传输等待" in dashboard.text
 
     forwarding = client.get("/forwarding")
     assert forwarding.status_code == 200, forwarding.text

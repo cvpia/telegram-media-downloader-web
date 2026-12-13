@@ -38,12 +38,12 @@
     </div>
     <div class="monitor-progress" aria-label="当前总下载进度"><span id="overall-progress-bar"></span></div>
     <div class="monitor-metrics">
-      <div><span>活动任务</span><strong id="stat-active">0</strong></div>
+      <div><span>正在下载</span><strong id="stat-active">0</strong></div>
+      <div><span>排队中</span><strong id="stat-queued">0</strong></div>
       <div><span>已下载流量</span><strong id="stat-downloaded">0 B</strong></div>
       <div><span>累计使用流量</span><strong id="stat-traffic">0 B</strong></div>
       <div><span>剩余时间</span><strong id="stat-eta">—</strong></div>
       <div><span>已完成总数</span><strong id="stat-completed">0</strong></div>
-      <div><span>重复跳过</span><strong id="stat-duplicates">0</strong></div>
     </div>
   </article>
 
@@ -53,6 +53,7 @@
       <div class="system-row"><span>下载服务</span><strong class="state-value" id="stat-state">待机</strong></div>
       <div class="system-row"><span>Telegram</span><strong class="connection-value {{ 'is-online' if telegram_connected else '' }}" id="stat-telegram">{{ '已连接' if telegram_connected else '未登录' }}</strong></div>
       <div class="system-row"><span>启用来源</span><strong id="stat-chats">0</strong></div>
+      <div class="system-row"><span>重复跳过</span><strong id="stat-duplicates">0</strong></div>
       <div class="system-row"><span>上次频道检查</span><strong id="stat-last-check">—</strong></div>
       <div class="system-row"><span>下次频道检查</span><strong id="stat-next-check">—</strong></div>
     </article>
@@ -90,14 +91,20 @@
 
 <section class="panel monitor-tabs-panel">
   <div class="monitor-tabs" role="tablist" aria-label="下载监控视图">
-    <button class="monitor-tab active" type="button" role="tab" aria-selected="true" data-monitor-tab="active">当前队列 <span id="tab-active-count">0</span></button>
+    <button class="monitor-tab active" type="button" role="tab" aria-selected="true" data-monitor-tab="transferring">正在下载 <span id="tab-transferring-count">0</span></button>
+    <button class="monitor-tab" type="button" role="tab" aria-selected="false" data-monitor-tab="queue">下载队列 <span id="tab-queue-count">0</span></button>
     <button class="monitor-tab" type="button" role="tab" aria-selected="false" data-monitor-tab="history">下载记录</button>
     <button class="monitor-tab" type="button" role="tab" aria-selected="false" data-monitor-tab="sources">下载来源</button>
   </div>
 
-  <div class="monitor-tab-pane" id="monitor-tab-active">
-    <div class="panel-heading"><div><h2>下载队列</h2><p class="muted">正在传输与等待调度的任务会同时显示，状态每秒更新</p></div><span class="live-dot">LIVE</span></div>
-    <div id="active-list" class="download-list"><p class="empty-state">暂无排队或正在下载的任务</p></div>
+  <div class="monitor-tab-pane" id="monitor-tab-transferring">
+    <div class="panel-heading"><div><h2>正在下载</h2><p class="muted">已占用下载槽并正在传输的任务；速度与进度每秒更新</p></div><span class="live-dot">LIVE</span></div>
+    <div id="transferring-list" class="download-list"><p class="empty-state">当前没有正在传输的任务</p></div>
+  </div>
+
+  <div class="monitor-tab-pane" id="monitor-tab-queue" hidden>
+    <div class="panel-heading"><div><h2>下载队列</h2><p class="muted">等待下载槽、等待重试或等待 Bot 恢复的任务，不计入正在下载</p></div><span class="tag tag-waiting">QUEUE</span></div>
+    <div id="queue-list" class="download-list"><p class="empty-state">下载队列为空</p></div>
   </div>
 
   <div class="monitor-tab-pane" id="monitor-tab-history" hidden>
@@ -317,11 +324,11 @@ function setText(element, value) {
 }
 
 function statusCopy(item, percent) {
-  if (item.status === 'queued') return { className: 'tag-waiting', text: '已加入队列' };
+  if (item.status === 'queued') return { className: 'tag-waiting', text: '等待调度' };
   if (item.status === 'retrying') {
     return { className: 'tag-waiting', text: `等待重试 ${formatDuration(item.retry_seconds)}` };
   }
-  if (item.status === 'waiting') return { className: 'tag-waiting', text: '等待 Telegram' };
+  if (item.status === 'waiting') return { className: 'tag-waiting', text: '传输等待' };
   return { className: 'tag-downloading', text: `下载中 ${percent.toFixed(0)}%` };
 }
 
@@ -369,20 +376,30 @@ function updateActiveCard(card, item) {
   if (card.title !== title) card.title = title;
 }
 
-let activeListSignature = '';
-function renderActive(active) {
-  const list = document.getElementById('active-list');
-  setText(document.getElementById('tab-active-count'), active.length);
-  const signature = active.map((item) => item.record_id).join('|');
-  if (signature !== activeListSignature) {
-    activeListSignature = signature;
-    list.innerHTML = active.length ? active.map(activeCardHtml).join('') : '<p class="empty-state">暂无正在进行的任务</p>';
+const downloadListSignatures = { transferring: '', queue: '' };
+function renderDownloadList(kind, items, emptyMessage) {
+  const listId = kind === 'transferring' ? 'transferring-list' : 'queue-list';
+  const countId = kind === 'transferring' ? 'tab-transferring-count' : 'tab-queue-count';
+  const list = document.getElementById(listId);
+  if (!list) return;
+  setText(document.getElementById(countId), items.length);
+  const signature = items.map((item) => `${item.record_id}:${item.status}`).join('|');
+  if (signature !== downloadListSignatures[kind]) {
+    downloadListSignatures[kind] = signature;
+    list.innerHTML = items.length
+      ? items.map(activeCardHtml).join('')
+      : `<p class="empty-state">${TMD.escape(emptyMessage)}</p>`;
     return;
   }
-  active.forEach((item) => {
+  items.forEach((item) => {
     const card = list.querySelector(`[data-record-id="${item.record_id}"]`);
     if (card) updateActiveCard(card, item);
   });
+}
+
+function renderTransfers(transferring, queue) {
+  renderDownloadList('transferring', transferring, '当前没有正在传输的任务');
+  renderDownloadList('queue', queue, '下载队列为空');
 }
 
 let sourceListSignature = '';
@@ -517,7 +534,8 @@ async function loadHistory(page = 1) {
 async function removeQueuedDownload(recordId) {
   if (!window.confirm('移除该下载任务？后续扫描将不再自动加入此消息。')) return;
   const result = await TMD.api(`/api/downloads/queue/${recordId}`, { method: 'DELETE' });
-  activeListSignature = '';
+  downloadListSignatures.transferring = '';
+  downloadListSignatures.queue = '';
   renderStatus(result);
   TMD.toast('任务已移除，后续扫描会跳过该消息', 'success');
   if (activeMonitorTab === 'history') loadHistory(historyPage);
@@ -526,12 +544,12 @@ async function removeQueuedDownload(recordId) {
 async function retryDownloadRecord(recordId) {
   const result = await TMD.api(`/api/downloads/${recordId}/retry`, { method: 'POST' });
   renderStatus(result);
-  setMonitorTab('active');
-  TMD.toast('任务已重新加入当前下载队列', 'success');
+  setMonitorTab('queue');
+  TMD.toast('任务已重新加入下载队列', 'success');
   loadHistory(historyPage);
 }
 
-let activeMonitorTab = 'active';
+let activeMonitorTab = 'transferring';
 function setMonitorTab(name) {
   activeMonitorTab = name;
   document.querySelectorAll('[data-monitor-tab]').forEach((button) => {
@@ -594,7 +612,7 @@ document.getElementById('history-body').addEventListener('click', (event) => {
   }
 });
 
-document.getElementById('active-list').addEventListener('click', (event) => {
+function handleDownloadListClick(event) {
   const playButton = event.target.closest('[data-play-telegram]');
   if (playButton) {
     TMD.openVideo(
@@ -610,7 +628,9 @@ document.getElementById('active-list').addEventListener('click', (event) => {
   removeQueuedDownload(button.dataset.removeDownload)
     .catch((err) => TMD.toast(err.message, 'error'))
     .finally(() => { button.disabled = false; });
-});
+}
+document.getElementById('transferring-list').addEventListener('click', handleDownloadListClick);
+document.getElementById('queue-list').addEventListener('click', handleDownloadListClick);
 
 document.getElementById('check-interval-minutes').addEventListener('input', () => {
   scheduleFormDirty = true;
@@ -726,7 +746,9 @@ function renderStatus(data) {
               : '下载服务处于待机状态'
   );
 
-  const active = data.active || [];
+  const fallbackActive = data.active || [];
+  const transferring = data.transferring || fallbackActive.filter((item) => !['queued', 'retrying'].includes(item.status));
+  const queue = data.queue || fallbackActive.filter((item) => ['queued', 'retrying'].includes(item.status));
   const chats = data.chats || [];
   const summary = data.summary || {};
   const percent = Math.min(100, Number(summary.percent) || 0);
@@ -745,7 +767,8 @@ function renderStatus(data) {
   }
   lastHistorySignature = historySignature;
   document.getElementById('stat-speed').textContent = formatSpeed(summary.total_speed);
-  document.getElementById('stat-active').textContent = summary.active_count ?? active.length;
+  document.getElementById('stat-active').textContent = summary.active_count ?? transferring.length;
+  document.getElementById('stat-queued').textContent = summary.queued_count ?? queue.length;
   document.getElementById('stat-downloaded').textContent = formatBytes(summary.total_downloaded);
   document.getElementById('stat-traffic').textContent = formatBytes(summary.total_traffic);
   document.getElementById('stat-eta').textContent = formatDuration(summary.eta_seconds);
@@ -775,7 +798,7 @@ function renderStatus(data) {
   }
   if (!errorMessage) dismissedErrorMessage = '';
 
-  renderActive(active);
+  renderTransfers(transferring, queue);
   renderSources(chats, data.preferred_chat_id);
   syncDownloadControls(data);
 }
@@ -784,13 +807,17 @@ function syncDownloadControls(data = latestDownloadStatus) {
   const controls = document.getElementById('download-controls');
   if (!controls || !data) return;
   const state = String(data.state || 'stopped');
-  const activeCount = Number(data.summary?.active_count ?? (data.active || []).length) || 0;
+  const pendingCount = Number(
+    (data.summary?.pending_count
+      ?? ((data.summary?.active_count ?? 0) + (data.summary?.queued_count ?? 0)))
+      || (data.active || []).length
+  ) || 0;
   const failedCount = Number(data.summary?.failed_count ?? 0) || 0;
   const availability = {
     start: !['running', 'monitoring', 'paused'].includes(state),
     pause: ['running', 'monitoring'].includes(state),
     resume: ['paused', 'stopped'].includes(state),
-    stop: state !== 'stopped' || activeCount > 0,
+    stop: state !== 'stopped' || pendingCount > 0,
     retry_failed: failedCount > 0
   };
   controls.querySelectorAll('[data-action]').forEach((button) => {
@@ -822,7 +849,7 @@ document.querySelectorAll('[data-action]').forEach((button) => {
       renderStatus(result);
       if (action === 'retry_failed') {
         const count = Number(result.requeued || 0);
-        if (count) setMonitorTab('active');
+        if (count) setMonitorTab('queue');
         TMD.toast(count ? `已重新排队 ${count} 个失败任务` : '没有可重试的失败任务', count ? 'success' : 'info');
       } else {
         TMD.toast(controlActionMessages[action] || '下载状态已更新', 'success');

@@ -92,6 +92,16 @@ class BotService:
         self._username = ""
         self._error = ""
 
+    def resume_client_for(self, chat_ref: str) -> Client | None:
+        """Return the Bot client for hidden Bot-inbox queue records."""
+
+        if not str(chat_ref or "").startswith("bot:"):
+            return None
+        bot = self._bot
+        if bot is None or not bot.is_connected:
+            return None
+        return bot
+
     def snapshot(self) -> dict[str, Any]:
         running = bool(self._bot is not None and self._bot.is_connected)
         return {

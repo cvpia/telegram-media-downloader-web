@@ -186,6 +186,7 @@ def test_downloader_snapshot_reports_speed_progress_and_disk(tmp_path: Path):
     assert snapshot["summary"] == {
         "active_count": 1,
         "queued_count": 0,
+        "pending_count": 1,
         "configured_count": 2,
         "enabled_count": 1,
         "total_speed": 1048576.0,
@@ -202,9 +203,11 @@ def test_downloader_snapshot_reports_speed_progress_and_disk(tmp_path: Path):
         "duplicate_count": 0,
         "terminal_count": 4,
     }
-    assert snapshot["active"][0]["percent"] == 50.0
-    assert snapshot["active"][0]["speed"] == 1048576.0
-    assert snapshot["active"][0]["eta_seconds"] == 5
+    assert snapshot["transferring"][0]["percent"] == 50.0
+    assert snapshot["transferring"][0]["speed"] == 1048576.0
+    assert snapshot["transferring"][0]["eta_seconds"] == 5
+    assert snapshot["queue"] == []
+    assert snapshot["active"] == snapshot["transferring"]
     assert snapshot["resource"]["download_dir"] == str(tmp_path)
     assert snapshot["resource"]["disk_total"] > 0
     assert 0 <= snapshot["resource"]["disk_percent"] <= 100
@@ -1367,7 +1370,7 @@ async def test_failed_download_keeps_partial_for_resume(tmp_path: Path, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_download_prefetches_chunks_up_to_configured_concurrency(
+async def test_download_starts_chunk_prefetch_with_single_connection(
     tmp_path: Path, monkeypatch
 ):
     payload = (
@@ -1420,7 +1423,7 @@ async def test_download_prefetches_chunks_up_to_configured_concurrency(
 
     assert success is True
     assert sorted(calls) == [(0, 1), (1, 1), (2, 1)]
-    assert max_active == 3
+    assert max_active == 1
     assert destination.read_bytes() == payload
     assert any(update[1].get("status") == "completed" for update in updates)
 
@@ -1799,7 +1802,12 @@ async def test_run_retries_failures_once_then_scans_channels_again(monkeypatch):
     service = DownloaderService(database, SimpleNamespace(), telegram=None)
     service.state = "running"
     calls = []
+    drain_calls = []
     monkeypatch.setattr("app.downloader.AUTO_SCAN_INTERVAL_SECONDS", 0.0)
+
+    async def fake_resume_pending():
+        drain_calls.append(service.current_chat)
+        return True
 
     async def fake_download_chat(received_chat):
         calls.append(
@@ -1809,19 +1817,21 @@ async def test_run_retries_failures_once_then_scans_channels_again(monkeypatch):
                 "state": service.state,
             }
         )
-        if len(calls) == 3:
+        if len(calls) == 2:
             service.state = "stopped"
 
+    monkeypatch.setattr(service, "_resume_pending_downloads", fake_resume_pending)
     monkeypatch.setattr(service, "_download_chat", fake_download_chat)
 
     await service._run()
 
-    assert len(calls) == 3
+    assert len(calls) == 2
     assert requeue_limits[0][0] == AUTO_RETRY_FAILED_LIMIT
     assert requeue_limits[0][1]["require_progress"] is True
     assert requeue_limits[0][1]["max_attempts"] >= 1
-    assert calls[1]["current_chat"] == "失败资源重试"
-    assert calls[2]["current_chat"] is None
+    assert drain_calls == ["恢复下载队列", "失败资源重试", "恢复下载队列"]
+    assert calls[0]["current_chat"] is None
+    assert calls[1]["current_chat"] is None
     assert service.last_check_channels == 1
     assert service.last_check_finished_at is not None
     assert service.state == "stopped"
@@ -2034,11 +2044,14 @@ def test_snapshot_merges_pending_retry_into_current_queue():
 
     snapshot = service.snapshot()
 
-    assert snapshot["summary"]["active_count"] == 1
+    assert snapshot["summary"]["active_count"] == 0
     assert snapshot["summary"]["queued_count"] == 1
+    assert snapshot["summary"]["pending_count"] == 1
+    assert snapshot["transferring"] == []
+    assert snapshot["queue"][0]["record_id"] == 41
+    assert snapshot["queue"][0]["status"] == "queued"
+    assert snapshot["queue"][0]["percent"] == 25.0
     assert snapshot["active"][0]["record_id"] == 41
-    assert snapshot["active"][0]["status"] == "queued"
-    assert snapshot["active"][0]["percent"] == 25.0
 
 
 @pytest.mark.asyncio
@@ -2730,3 +2743,173 @@ def test_media_specific_no_data_failures_do_not_trip_circuit_breaker():
 
     assert service.state == "running"
     assert service._consecutive_terminal_failures == 0
+
+@pytest.mark.asyncio
+async def test_resume_pending_downloads_includes_hidden_bot_source(
+    tmp_path: Path, monkeypatch
+):
+    now = datetime.now(UTC)
+    destination = tmp_path / "Bot 收件箱" / "clip.mp4"
+    record = {
+        "id": 51,
+        "chat_id": 3,
+        "chat_title": "Bot 收件箱",
+        "message_id": 77,
+        "file_name": str(destination),
+        "media_type": "video",
+        "downloaded_size": 1024,
+        "total_size": 4096,
+        "status": "retry_wait",
+        "attempt_count": 1,
+        "started_at": now.isoformat(),
+        "next_retry_at": None,
+        "retry_requested_at": None,
+    }
+    message = SimpleNamespace(id=77, chat=SimpleNamespace(id=123))
+    media = SimpleNamespace(file_name="clip.mp4", file_size=4096, file_id="file-77")
+    calls = []
+    updates = []
+
+    class FakeBotClient:
+        async def get_messages(self, chat_ref, message_ids):
+            calls.append(("get_messages", chat_ref, message_ids))
+            return message
+
+    bot_client = FakeBotClient()
+    database = SimpleNamespace(
+        pending_downloads=lambda limit: [record],
+        get_chat=lambda chat_id: {
+            "id": 3,
+            "chat_ref": "bot:123",
+            "title": "Bot 收件箱",
+        },
+        update_download=lambda record_id, **kwargs: updates.append(
+            (record_id, kwargs)
+        ),
+    )
+    service = DownloaderService(
+        database,
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            preferred_download_chat_id=lambda: None,
+        ),
+        SimpleNamespace(get_client=lambda: _async_value(SimpleNamespace())),
+    )
+    service.state = "running"
+    service.set_resume_client_resolver(
+        lambda chat_ref: bot_client if chat_ref == "bot:123" else None
+    )
+    monkeypatch.setattr(
+        "app.downloader.detect_media", lambda value: ("video", media)
+    )
+
+    async def fake_download(**kwargs):
+        calls.append(("download", kwargs))
+        return True
+
+    monkeypatch.setattr(service, "_download_message", fake_download)
+
+    resumed = await service._resume_pending_downloads()
+
+    assert resumed is True
+    assert calls[0] == ("get_messages", 123, 77)
+    assert calls[1][0] == "download"
+    assert calls[1][1]["client_override"] is bot_client
+    assert calls[1][1]["chat_ref"] == 123
+    assert calls[1][1]["chat_id"] == 3
+    assert calls[1][1]["destination_override"] == destination
+    assert updates == []
+
+
+@pytest.mark.asyncio
+async def test_resume_pending_downloads_fails_stale_zero_byte_queue(
+    tmp_path: Path,
+):
+    record = {
+        "id": 52,
+        "chat_id": 8,
+        "chat_title": "Stale",
+        "message_id": 78,
+        "file_name": str(tmp_path / "stale.mp4"),
+        "media_type": "video",
+        "downloaded_size": 0,
+        "total_size": 100,
+        "status": "retry_wait",
+        "attempt_count": 1,
+        "started_at": (datetime.now(UTC) - timedelta(hours=7)).isoformat(),
+        "next_retry_at": None,
+        "retry_requested_at": None,
+    }
+    updates = []
+    database = SimpleNamespace(
+        pending_downloads=lambda limit: [record],
+        update_download=lambda record_id, **kwargs: updates.append(
+            (record_id, kwargs)
+        ),
+    )
+    service = DownloaderService(
+        database,
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            preferred_download_chat_id=lambda: None,
+        ),
+        telegram=None,
+    )
+    service.state = "running"
+
+    resumed = await service._resume_pending_downloads()
+
+    assert resumed is True
+    assert updates == [
+        (
+            52,
+            {
+                "status": "failed",
+                "error": (
+                    "任务超过 6 小时没有任何下载进度，已停止自动恢复；"
+                    "可在下载记录中手动重试"
+                ),
+                "error_code": "StaleZeroByte",
+                "next_retry_at": None,
+            },
+        )
+    ]
+
+
+def test_next_check_target_wakes_for_pending_retry_before_scan_interval(
+    tmp_path: Path,
+):
+    retry_at = datetime.now(UTC) + timedelta(seconds=4)
+    database = SimpleNamespace(
+        pending_downloads=lambda limit: [
+            {
+                "id": 61,
+                "status": "retry_wait",
+                "next_retry_at": retry_at.isoformat(),
+            }
+        ]
+    )
+    service = DownloaderService(
+        database,
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            channel_check_interval_seconds=lambda: 600,
+        ),
+        telegram=None,
+    )
+
+    target = service._next_check_target()
+
+    assert abs(target - retry_at.timestamp()) < 1
+
+def test_downloader_starts_chunk_transfer_conservatively(tmp_path: Path):
+    service = DownloaderService(
+        SimpleNamespace(),
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            max_concurrent_downloads=lambda: 3,
+        ),
+        telegram=None,
+    )
+
+    assert service._transfer_gate.current_limit == 1

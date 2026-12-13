@@ -356,8 +356,10 @@ class DownloaderService:
         self._duplicate_lock = asyncio.Lock()
         self._active_unique_claims: dict[str, asyncio.Future[None]] = {}
         self._transfer_gate = AdaptiveTransferGate(
-            self._configured_concurrency_limit
+            self._configured_concurrency_limit,
+            initial_concurrency=1,
         )
+        self._resume_client_resolver: Any | None = None
 
     @property
     def library_revision(self) -> int:
@@ -397,13 +399,41 @@ class DownloaderService:
     def _next_check_target(self) -> float:
         if self._next_check_override is not None:
             return self._next_check_override
-        return time.time() + self._configured_check_interval()
+        now = time.time()
+        target = now + self._configured_check_interval()
+        pending_loader = getattr(self.database, "pending_downloads", None)
+        if not callable(pending_loader):
+            return target
+        try:
+            pending = pending_loader(500)
+        except TypeError:
+            pending = pending_loader()
+        for record in pending:
+            retry_at = self._record_datetime(record.get("next_retry_at"))
+            if retry_at is not None:
+                target = min(target, max(now, retry_at.timestamp()))
+        return target
 
     def request_scan_now(self) -> None:
         """Wake the monitor so a manually queued retry is processed immediately."""
 
         self._manual_scan_requested = True
         self._schedule_event.set()
+
+    def set_resume_client_resolver(self, resolver: Any | None) -> None:
+        """Register clients for hidden sources such as the Bot inbox."""
+
+        self._resume_client_resolver = resolver if callable(resolver) else None
+
+    def _resume_client_for(self, chat_ref: str) -> Any | None:
+        resolver = self._resume_client_resolver
+        if not callable(resolver):
+            return None
+        try:
+            return resolver(chat_ref)
+        except Exception:
+            logger.exception("Unable to resolve a resume client for %s", chat_ref)
+            return None
 
     def update_channel_check_schedule(
         self,
@@ -616,22 +646,35 @@ class DownloaderService:
             int(duplicate_counter() or 0) if callable(duplicate_counter) else 0
         )
         now = time.monotonic()
-        active = [self._active_snapshot(item, now) for item in self._active.values()]
-        active_ids = {int(item["record_id"]) for item in active if item.get("record_id")}
+        transferring: list[dict[str, Any]] = []
+        queue: list[dict[str, Any]] = []
+        active_items = [self._active_snapshot(item, now) for item in self._active.values()]
+        active_ids = {
+            int(item["record_id"])
+            for item in active_items
+            if item.get("record_id")
+        }
+        for item in active_items:
+            if item.get("status") == "retrying":
+                queue.append(item)
+            else:
+                transferring.append(item)
         pending_loader = getattr(self.database, "pending_downloads", None)
-        pending = pending_loader(100) if callable(pending_loader) else []
-        queued_count = 0
+        pending = pending_loader(500) if callable(pending_loader) else []
         for record in pending:
             record_id = int(record.get("id") or 0)
             if record_id <= 0 or record_id in active_ids:
                 continue
-            active.append(self._queued_snapshot(record))
+            queue.append(self._queued_snapshot(record))
             active_ids.add(record_id)
-            queued_count += 1
-        total_downloaded = sum(int(item.get("downloaded") or 0) for item in active)
-        total_size = sum(int(item.get("total") or 0) for item in active)
-        total_speed = sum(float(item.get("speed") or 0) for item in active)
-        remaining = sum(int(item.get("remaining") or 0) for item in active)
+        # Preserve the legacy combined list for API consumers while the Web UI
+        # uses the explicit transferring and queue collections below.
+        active = [*transferring, *queue]
+        all_pending = active
+        total_downloaded = sum(int(item.get("downloaded") or 0) for item in all_pending)
+        total_size = sum(int(item.get("total") or 0) for item in all_pending)
+        total_speed = sum(float(item.get("speed") or 0) for item in all_pending)
+        remaining = sum(int(item.get("remaining") or 0) for item in all_pending)
         terminal_count = sum(
             int(counts.get(status, 0))
             for status in ("completed", "skipped", "failed")
@@ -655,11 +698,14 @@ class DownloaderService:
                 else None
             ),
             "preferred_chat_id": preferred_chat_id,
+            "transferring": transferring,
+            "queue": queue,
             "active": active,
             "chats": chats,
             "summary": {
-                "active_count": len(active),
-                "queued_count": queued_count,
+                "active_count": len(transferring),
+                "queued_count": len(queue),
+                "pending_count": len(active),
                 "configured_count": len(chats),
                 "enabled_count": sum(bool(chat.get("enabled")) for chat in chats),
                 "total_speed": round(total_speed, 1),
@@ -1367,6 +1413,11 @@ class DownloaderService:
                 self.last_check_finished_at = None
                 self.last_check_new_tasks = 0
                 records_before = self._download_record_total()
+                self.current_chat = "恢复下载队列"
+                await self._resume_pending_downloads()
+                if self.state != "running":
+                    break
+                self.current_chat = None
                 await self._download_chats(chats, retry=False)
                 records_after = self._download_record_total()
                 self.last_check_finished_at = datetime.now(UTC).isoformat().replace(
@@ -1399,7 +1450,7 @@ class DownloaderService:
                         requeued = int(requeue(AUTO_RETRY_FAILED_LIMIT) or 0)
                     if requeued:
                         self.current_chat = "失败资源重试"
-                        await self._download_chats(chats, retry=True)
+                        await self._resume_pending_downloads()
                 if self.state != "running":
                     break
 
@@ -1632,6 +1683,212 @@ class DownloaderService:
         if self.state == "stopped":
             raise asyncio.CancelledError
 
+    @staticmethod
+    def _record_datetime(value: Any) -> datetime | None:
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed
+
+    def _pending_record_state(
+        self,
+        record: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> str:
+        now = now or datetime.now(UTC)
+        downloaded = max(0, int(record.get("downloaded_size") or 0))
+        retry_requested = str(record.get("retry_requested_at") or "").strip()
+        started_at = self._record_datetime(record.get("started_at"))
+        if downloaded <= 0 and not retry_requested and started_at is not None:
+            stale_before = now - timedelta(
+                seconds=DOWNLOAD_ZERO_BYTE_RESUME_GRACE_SECONDS
+            )
+            if started_at < stale_before:
+                return "stale"
+        retry_at = self._record_datetime(record.get("next_retry_at"))
+        if retry_at is not None and retry_at > now:
+            return "waiting"
+        return "ready"
+
+    def _fail_pending_record(
+        self,
+        record: dict[str, Any],
+        *,
+        error: str,
+        error_code: str,
+    ) -> None:
+        updater = getattr(self.database, "update_download", None)
+        record_id = int(record.get("id") or 0)
+        if record_id <= 0 or not callable(updater):
+            return
+        updater(
+            record_id,
+            status="failed",
+            error=error,
+            error_code=error_code,
+            next_retry_at=None,
+        )
+
+    def _keep_pending_record_retryable(
+        self,
+        record: dict[str, Any],
+        *,
+        error: str,
+        error_code: str,
+    ) -> None:
+        updater = getattr(self.database, "update_download", None)
+        record_id = int(record.get("id") or 0)
+        if record_id <= 0 or not callable(updater):
+            return
+        updater(
+            record_id,
+            status="retry_wait",
+            error=error,
+            error_code=error_code,
+            next_retry_at=None,
+        )
+
+    async def _resume_pending_downloads(self) -> bool:
+        """Resume every due queue record, including hidden Bot sources.
+
+        The channel scan and the download queue are intentionally separate:
+        disabled or hidden sources may still have unfinished records that must
+        continue after a process restart.
+        """
+
+        loader = getattr(self.database, "pending_downloads", None)
+        if not callable(loader):
+            return True
+        try:
+            records = loader(500)
+        except TypeError:
+            records = loader()
+        if not records:
+            return True
+
+        now = datetime.now(UTC)
+        active_ids = set(self._active) | set(self._active_tasks)
+        grouped: dict[int, list[dict[str, Any]]] = {}
+        for record in records:
+            record_id = int(record.get("id") or 0)
+            if record_id <= 0 or record_id in active_ids:
+                continue
+            state = self._pending_record_state(record, now=now)
+            if state == "stale":
+                self._fail_pending_record(
+                    record,
+                    error=(
+                        "任务超过 6 小时没有任何下载进度，已停止自动恢复；"
+                        "可在下载记录中手动重试"
+                    ),
+                    error_code="StaleZeroByte",
+                )
+                logger.warning(
+                    "Marked stale zero-byte queue record %s as failed", record_id
+                )
+                continue
+            if state != "ready":
+                continue
+            chat_id = int(record.get("chat_id") or 0)
+            if chat_id <= 0:
+                self._fail_pending_record(
+                    record,
+                    error="下载记录缺少频道信息，无法恢复",
+                    error_code="ChatMissing",
+                )
+                continue
+            grouped.setdefault(chat_id, []).append(record)
+
+        all_succeeded = True
+        for chat_id, chat_records in grouped.items():
+            await self._wait_if_paused()
+            get_chat = getattr(self.database, "get_chat", None)
+            chat = get_chat(chat_id) if callable(get_chat) else None
+            if chat is None:
+                for record in chat_records:
+                    self._fail_pending_record(
+                        record,
+                        error="下载来源已不存在，无法恢复任务",
+                        error_code="ChatMissing",
+                    )
+                all_succeeded = False
+                continue
+
+            raw_ref = str(chat.get("chat_ref") or "").strip()
+            if not raw_ref:
+                for record in chat_records:
+                    self._fail_pending_record(
+                        record,
+                        error="下载来源缺少 Telegram 会话地址，无法恢复任务",
+                        error_code="ChatReferenceMissing",
+                    )
+                all_succeeded = False
+                continue
+
+            client: Any | None = None
+            effective_ref: int | str = raw_ref
+            if raw_ref.startswith("bot:"):
+                client = self._resume_client_for(raw_ref)
+                bot_ref = raw_ref.split(":", 1)[1].strip()
+                if re.fullmatch(r"-?\d+", bot_ref):
+                    effective_ref = int(bot_ref)
+                else:
+                    effective_ref = bot_ref
+                if client is None:
+                    for record in chat_records:
+                        self._keep_pending_record_retryable(
+                            record,
+                            error="Telegram Bot 尚未就绪，队列将在 Bot 启动后继续",
+                            error_code="BotClientUnavailable",
+                        )
+                    all_succeeded = False
+                    continue
+            else:
+                try:
+                    client = await self.telegram.get_client()
+                except Exception as exc:
+                    for record in chat_records:
+                        self._keep_pending_record_retryable(
+                            record,
+                            error=f"恢复下载失败：{exc}",
+                            error_code=exc.__class__.__name__,
+                        )
+                    all_succeeded = False
+                    continue
+                if re.fullmatch(r"-?\d+", raw_ref):
+                    effective_ref = int(raw_ref)
+
+            title = str(chat.get("title") or chat_records[0].get("chat_title") or "")
+            priority = chat_id == self._preferred_chat_id()
+            try:
+                resumed = await self._resume_download_records(
+                    chat_records,
+                    client=client,
+                    chat_ref=effective_ref,
+                    chat_title=title,
+                    priority=priority,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Unable to resume pending queue for chat %s", chat_id)
+                for record in chat_records:
+                    self._keep_pending_record_retryable(
+                        record,
+                        error=f"恢复下载失败：{exc}",
+                        error_code=exc.__class__.__name__,
+                    )
+                resumed = False
+            if not resumed:
+                all_succeeded = False
+        return all_succeeded
+
     async def _resume_incomplete_downloads(
         self,
         *,
@@ -1652,16 +1909,49 @@ class DownloaderService:
         except TypeError:
             # Compatibility for lightweight database doubles.
             records = resumable(chat["id"])
+        return await self._resume_download_records(
+            records,
+            client=client,
+            chat_ref=chat_ref,
+            chat_title=chat_title,
+            priority=priority,
+        )
+
+    async def _resume_download_records(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        client: Any,
+        chat_ref: int | str,
+        chat_title: str,
+        priority: bool = False,
+    ) -> bool:
         if not records:
             return True
         all_succeeded = True
         root = self.settings.download_dir().resolve()
+        now = datetime.now(UTC)
         for offset in range(0, len(records), DOWNLOAD_BATCH_SIZE):
             await self._wait_if_paused()
             tasks: list[asyncio.Task[bool]] = []
             for record in records[offset : offset + DOWNLOAD_BATCH_SIZE]:
                 await self._wait_if_paused()
                 record_id = int(record["id"])
+                if record_id in self._active or record_id in self._active_tasks:
+                    continue
+                state = self._pending_record_state(record, now=now)
+                if state == "stale":
+                    self._fail_pending_record(
+                        record,
+                        error=(
+                            "任务超过 6 小时没有任何下载进度，已停止自动恢复；"
+                            "可在下载记录中手动重试"
+                        ),
+                        error_code="StaleZeroByte",
+                    )
+                    continue
+                if state != "ready":
+                    continue
                 try:
                     destination = normalize_destination_path(
                         root,
@@ -1698,6 +1988,8 @@ class DownloaderService:
                     self.last_error = f"{chat_title}: 恢复下载失败：{exc}"
                     all_succeeded = False
                     continue
+                if isinstance(message, list):
+                    message = message[0] if message else None
                 if message is None:
                     self.database.update_download(
                         record_id,
@@ -1725,7 +2017,7 @@ class DownloaderService:
                             media=media,
                             media_type=media_type,
                             file_name=getattr(media, "file_name", None),
-                            chat_id=chat["id"],
+                            chat_id=int(record.get("chat_id") or 0),
                             chat_title=chat_title,
                             destination_override=destination,
                             client_override=client,
@@ -1825,18 +2117,6 @@ class DownloaderService:
         self.database.update_chat_metadata(chat["id"], title=str(title))
         self.current_chat = str(title)
         priority = int(chat["id"]) == self._preferred_chat_id()
-
-        if not await self._resume_incomplete_downloads(
-            client=client,
-            chat=chat,
-            chat_ref=chat_ref,
-            chat_title=str(title),
-            priority=priority,
-        ):
-            self.last_error = (
-                self.last_error
-                or f"频道“{title}”未完成记录仍有失败，已继续扫描新消息"
-            )
 
         date_from = parse_date_bound(chat.get("date_from"))
         date_to = parse_date_bound(chat.get("date_to"), end_of_day=True)

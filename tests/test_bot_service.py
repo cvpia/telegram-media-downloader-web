@@ -574,3 +574,14 @@ async def test_bot_help_only_responds_to_owner(tmp_path: Path):
         ),
     )
     assert sent and "/listen_forward" in sent[0][1]
+
+def test_resume_client_for_only_returns_connected_bot_client(tmp_path: Path):
+    service, _ = _service(tmp_path)
+    connected = SimpleNamespace(is_connected=True)
+    service._bot = connected
+
+    assert service.resume_client_for("bot:123") is connected
+    assert service.resume_client_for("@channel") is None
+
+    service._bot = SimpleNamespace(is_connected=False)
+    assert service.resume_client_for("bot:123") is None

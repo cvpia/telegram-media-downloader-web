@@ -234,6 +234,7 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
             downloader,
             enabled=runtime.start_downloader,
         )
+        downloader.set_resume_client_resolver(bot.resume_client_for)
         app.state.services = Services(database, settings, telegram, downloader, bot)
         app.state.runtime = runtime
         logger.info("%s %s started", APP_NAME, APP_VERSION)
@@ -241,8 +242,12 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         try:
             if runtime.start_downloader:
                 async def start_background_services() -> None:
-                    # Resume automatic channel monitoring after a restart, then
-                    # start the optional Bot without blocking the Web UI.
+                    # Start the Bot first so hidden Bot-inbox queue records can
+                    # be resumed by the downloader during the same startup.
+                    try:
+                        await bot.start()
+                    except Exception:
+                        logger.exception("Telegram Bot 启动失败")
                     if settings.telegram_connected:
                         try:
                             await downloader.start()
@@ -251,10 +256,6 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
                             logger.info("自动频道监控未启动：%s", exc)
                         except Exception:
                             logger.exception("自动频道监控启动失败")
-                    try:
-                        await bot.start()
-                    except Exception:
-                        logger.exception("Telegram Bot 启动失败")
 
                 bot_start_task = asyncio.create_task(
                     start_background_services(),
