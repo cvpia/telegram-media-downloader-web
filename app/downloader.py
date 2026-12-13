@@ -349,6 +349,10 @@ class DownloaderService:
         self._consecutive_terminal_failures = 0
         self._resource_cache: dict[str, Any] | None = None
         self._resource_cache_at = 0.0
+        self.last_check_started_at: str | None = None
+        self.last_check_finished_at: str | None = None
+        self.last_check_channels = 0
+        self.last_check_new_tasks = 0
         self._duplicate_lock = asyncio.Lock()
         self._active_unique_claims: dict[str, asyncio.Future[None]] = {}
         self._transfer_gate = AdaptiveTransferGate(
@@ -481,6 +485,54 @@ class DownloaderService:
         return sorted(chats, key=lambda chat: int(chat["id"]) != preferred)
 
     @staticmethod
+    def _queued_snapshot(item: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
+        now = now or datetime.now(UTC)
+        total = max(0, int(item.get("total_size") or 0))
+        downloaded = max(0, int(item.get("downloaded_size") or 0))
+        if total:
+            downloaded = min(downloaded, total)
+        retry_seconds = None
+        retry_at = item.get("next_retry_at")
+        if retry_at:
+            try:
+                parsed = datetime.fromisoformat(str(retry_at).replace("Z", "+00:00"))
+                retry_seconds = round(max(0.0, (parsed - now).total_seconds()), 1)
+            except (TypeError, ValueError):
+                retry_seconds = None
+        status = (
+            "retrying"
+            if retry_seconds is not None and retry_seconds > 0
+            else "queued"
+        )
+        return {
+            "record_id": int(item["id"]),
+            "chat": str(item.get("chat_title") or "未知频道"),
+            "chat_id": int(item.get("chat_id") or 0),
+            "message_id": int(item.get("message_id") or 0),
+            "file_name": str(item.get("file_name") or ""),
+            "media_type": str(item.get("media_type") or "document"),
+            "downloaded": downloaded,
+            "total": total,
+            "remaining": max(0, total - downloaded),
+            "percent": round(downloaded / total * 100, 1) if total else 0.0,
+            "speed": 0.0,
+            "eta_seconds": None,
+            "status": status,
+            "attempt": max(0, int(item.get("attempt_count") or 0)),
+            "max_attempts": DOWNLOAD_MAX_ATTEMPTS,
+            "retry_at": retry_at,
+            "retry_seconds": retry_seconds,
+            "waiting_seconds": retry_seconds,
+            "error": item.get("error"),
+        }
+
+    def _download_record_total(self) -> int:
+        counter = getattr(self.database, "download_counts", None)
+        if not callable(counter):
+            return 0
+        return sum(int(value or 0) for value in counter().values())
+
+    @staticmethod
     def _active_snapshot(item: dict[str, Any], now: float | None = None) -> dict[str, Any]:
         now = time.monotonic() if now is None else now
         item = dict(item)
@@ -565,6 +617,17 @@ class DownloaderService:
         )
         now = time.monotonic()
         active = [self._active_snapshot(item, now) for item in self._active.values()]
+        active_ids = {int(item["record_id"]) for item in active if item.get("record_id")}
+        pending_loader = getattr(self.database, "pending_downloads", None)
+        pending = pending_loader(100) if callable(pending_loader) else []
+        queued_count = 0
+        for record in pending:
+            record_id = int(record.get("id") or 0)
+            if record_id <= 0 or record_id in active_ids:
+                continue
+            active.append(self._queued_snapshot(record))
+            active_ids.add(record_id)
+            queued_count += 1
         total_downloaded = sum(int(item.get("downloaded") or 0) for item in active)
         total_size = sum(int(item.get("total") or 0) for item in active)
         total_speed = sum(float(item.get("speed") or 0) for item in active)
@@ -578,6 +641,10 @@ class DownloaderService:
             "library_revision": self._library_revision,
             "current_chat": self.current_chat,
             "last_error": self.last_error,
+            "last_check_started_at": self.last_check_started_at,
+            "last_check_finished_at": self.last_check_finished_at,
+            "last_check_channels": self.last_check_channels,
+            "last_check_new_tasks": self.last_check_new_tasks,
             "next_scan_at": self.next_scan_at,
             "auto_scan_interval": self._configured_check_interval(),
             "next_check_scheduled_at": (
@@ -592,6 +659,7 @@ class DownloaderService:
             "chats": chats,
             "summary": {
                 "active_count": len(active),
+                "queued_count": queued_count,
                 "configured_count": len(chats),
                 "enabled_count": sum(bool(chat.get("enabled")) for chat in chats),
                 "total_speed": round(total_speed, 1),
@@ -1081,6 +1149,24 @@ class DownloaderService:
         result["requeued"] = requeued
         return result
 
+    async def check_now(self) -> dict[str, Any]:
+        """Wake automatic channel monitoring immediately."""
+
+        if not self.settings.telegram_connected:
+            raise ValueError("请先完成 Telegram 登录")
+        if not self._enabled_chats_in_priority_order():
+            raise ValueError("请至少添加一个启用的下载频道")
+        if self._task and not self._task.done():
+            if self.state == "paused":
+                self.state = "running"
+            self.request_scan_now()
+            result = self.snapshot()
+        else:
+            result = await self.start()
+        result["check_requested"] = True
+        logger.info("已请求立即检查频道更新")
+        return result
+
     async def retry_download(self, download_id: int) -> dict[str, Any]:
         if not self.settings.telegram_connected:
             raise ValueError("请先完成 Telegram 登录")
@@ -1275,7 +1361,24 @@ class DownloaderService:
                 chats = self._enabled_chats_in_priority_order()
                 if not chats:
                     raise ValueError("请至少添加一个启用的下载频道")
+                self.last_check_started_at = datetime.now(UTC).isoformat().replace(
+                    "+00:00", "Z"
+                )
+                self.last_check_finished_at = None
+                self.last_check_new_tasks = 0
+                records_before = self._download_record_total()
                 await self._download_chats(chats, retry=False)
+                records_after = self._download_record_total()
+                self.last_check_finished_at = datetime.now(UTC).isoformat().replace(
+                    "+00:00", "Z"
+                )
+                self.last_check_channels = len(chats)
+                self.last_check_new_tasks = max(0, records_after - records_before)
+                logger.info(
+                    "频道检查完成：扫描 %s 个来源，新增 %s 条任务",
+                    self.last_check_channels,
+                    self.last_check_new_tasks,
+                )
                 if self.state != "running":
                     break
 

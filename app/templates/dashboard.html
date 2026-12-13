@@ -2,12 +2,12 @@
 {% block title %}下载监控 · {{ app_name }}{% endblock %}
 {% block content %}
 <section class="content-heading">
-  <div><div class="eyebrow">DOWNLOAD MONITOR</div><h1>下载监控</h1><p class="muted">实时查看下载速度、任务进度、队列状态和存储空间；队列完成后会持续检查频道更新并自动下载新内容。</p></div>
+  <div><div class="eyebrow">DOWNLOAD MONITOR</div><h1>下载监控</h1><p class="muted">实时查看下载队列、频道检查计划与存储资源；自动监控会在服务启动后恢复，并持续拉取频道中的新内容。</p></div>
   <div class="button-row" id="download-controls">
-    <button class="button button-primary" data-action="start">开始下载</button>
-    <button class="button button-ghost" data-action="pause">暂停</button>
-    <button class="button button-ghost" data-action="resume">继续</button>
-    <button class="button button-danger" data-action="stop">停止</button>
+    <button class="button button-primary" data-action="start">启动自动监控</button>
+    <button class="button button-ghost" data-action="pause">暂停监控</button>
+    <button class="button button-ghost" data-action="resume">继续监控</button>
+    <button class="button button-danger" data-action="stop">停止监控</button>
     <button class="button button-ghost" data-action="retry_failed">重试失败</button>
   </div>
 </section>
@@ -53,6 +53,7 @@
       <div class="system-row"><span>下载服务</span><strong class="state-value" id="stat-state">待机</strong></div>
       <div class="system-row"><span>Telegram</span><strong class="connection-value {{ 'is-online' if telegram_connected else '' }}" id="stat-telegram">{{ '已连接' if telegram_connected else '未登录' }}</strong></div>
       <div class="system-row"><span>启用来源</span><strong id="stat-chats">0</strong></div>
+      <div class="system-row"><span>上次频道检查</span><strong id="stat-last-check">—</strong></div>
       <div class="system-row"><span>下次频道检查</span><strong id="stat-next-check">—</strong></div>
     </article>
     <article class="panel check-schedule-card">
@@ -63,9 +64,11 @@
       </div>
       <div class="check-schedule-actions">
         <button class="button button-primary button-small" id="save-check-schedule" type="button">保存检查计划</button>
+        <button class="button button-ghost button-small" id="check-channels-now" type="button">立即检查更新</button>
         <button class="button button-ghost button-small" id="clear-check-schedule" type="button">恢复自动间隔</button>
       </div>
       <small class="check-schedule-help" id="check-schedule-help">未指定固定时间时，每轮任务结束后按自动间隔检查。</small>
+      <small class="check-last-run" id="check-last-run">上次检查：等待首轮运行</small>
     </article>
     <article class="panel resource-card">
       <div class="panel-heading"><div><h2>存储资源</h2><p class="muted">下载目录所在磁盘</p></div><span class="resource-icon" aria-hidden="true">⌂</span></div>
@@ -87,14 +90,14 @@
 
 <section class="panel monitor-tabs-panel">
   <div class="monitor-tabs" role="tablist" aria-label="下载监控视图">
-    <button class="monitor-tab active" type="button" role="tab" aria-selected="true" data-monitor-tab="active">当前任务 <span id="tab-active-count">0</span></button>
+    <button class="monitor-tab active" type="button" role="tab" aria-selected="true" data-monitor-tab="active">当前队列 <span id="tab-active-count">0</span></button>
     <button class="monitor-tab" type="button" role="tab" aria-selected="false" data-monitor-tab="history">下载记录</button>
     <button class="monitor-tab" type="button" role="tab" aria-selected="false" data-monitor-tab="sources">下载来源</button>
   </div>
 
   <div class="monitor-tab-pane" id="monitor-tab-active">
-    <div class="panel-heading"><div><h2>正在下载</h2><p class="muted">速度、进度和剩余时间每秒更新</p></div><span class="live-dot">LIVE</span></div>
-    <div id="active-list" class="download-list"><p class="empty-state">暂无正在进行的任务</p></div>
+    <div class="panel-heading"><div><h2>下载队列</h2><p class="muted">正在传输与等待调度的任务会同时显示，状态每秒更新</p></div><span class="live-dot">LIVE</span></div>
+    <div id="active-list" class="download-list"><p class="empty-state">暂无排队或正在下载的任务</p></div>
   </div>
 
   <div class="monitor-tab-pane" id="monitor-tab-history" hidden>
@@ -279,6 +282,26 @@ function renderCheckSchedule(data) {
   );
   const clearButton = document.getElementById('clear-check-schedule');
   if (clearButton) clearButton.disabled = !manual;
+  renderLastCheck(data);
+}
+
+function renderLastCheck(data) {
+  const started = data.last_check_started_at;
+  const finished = data.last_check_finished_at;
+  const summary = document.getElementById('check-last-run');
+  let display = '上次检查：等待首轮运行';
+  if (started && !finished) {
+    display = '上次检查：正在扫描频道…';
+  } else if (finished) {
+    const channels = Number(data.last_check_channels) || 0;
+    const newTasks = Number(data.last_check_new_tasks) || 0;
+    display = `上次检查：${formatBeijingTime(finished)} · ${channels} 个来源 · 新增 ${newTasks} 条任务`;
+  }
+  setText(summary, display);
+  setText(
+    document.getElementById('stat-last-check'),
+    finished ? formatBeijingTime(finished) : (started ? '检查中' : '—')
+  );
 }
 
 function progressPercent(item) {
@@ -294,6 +317,7 @@ function setText(element, value) {
 }
 
 function statusCopy(item, percent) {
+  if (item.status === 'queued') return { className: 'tag-waiting', text: '已加入队列' };
   if (item.status === 'retrying') {
     return { className: 'tag-waiting', text: `等待重试 ${formatDuration(item.retry_seconds)}` };
   }
@@ -304,13 +328,16 @@ function statusCopy(item, percent) {
 function activeCardHtml(item) {
   const percent = Math.min(100, Number(item.percent) || 0);
   const status = statusCopy(item, percent);
+  const fileName = displayFileName(item.file_name);
+  const canPlayOnline = ['video', 'video_note', 'animation', 'audio', 'voice'].includes(item.media_type);
   return `<article class="download-card ${item.status === 'retrying' ? 'is-retrying' : ''}" data-record-id="${item.record_id}" title="${TMD.escape(item.error || '')}">
     <div class="download-card-head">
       ${mediaTypeIconHtml(item.media_type)}
-      <div class="download-title"><strong>${TMD.escape(item.file_name)}</strong><small>${TMD.escape(item.chat)} · 消息 #${item.message_id} · 第 ${item.attempt || 1}/${item.max_attempts || 1} 次</small></div>
+      <div class="download-title"><strong>${TMD.escape(fileName)}</strong><small>${TMD.escape(item.chat)} · 消息 #${item.message_id} · 第 ${item.attempt || 1}/${item.max_attempts || 1} 次</small></div>
       <div class="download-card-actions">
         <span class="tag ${status.className}" data-field="status">${status.text}</span>
         <button class="history-media-link history-remove-link" type="button" data-remove-download="${item.record_id}">移除</button>
+        ${canPlayOnline ? `<button class="history-media-link queue-online-link" type="button" data-play-telegram data-download-id="${item.record_id}" data-media-title="${TMD.escape(fileName)}">在线播放</button>` : ''}
       </div>
     </div>
     <div class="download-progress"><span data-field="progress" style="width:${percent}%"></span></div>
@@ -499,7 +526,8 @@ async function removeQueuedDownload(recordId) {
 async function retryDownloadRecord(recordId) {
   const result = await TMD.api(`/api/downloads/${recordId}/retry`, { method: 'POST' });
   renderStatus(result);
-  TMD.toast('任务已重新加入下载队列', 'success');
+  setMonitorTab('active');
+  TMD.toast('任务已重新加入当前下载队列', 'success');
   loadHistory(historyPage);
 }
 
@@ -567,6 +595,15 @@ document.getElementById('history-body').addEventListener('click', (event) => {
 });
 
 document.getElementById('active-list').addEventListener('click', (event) => {
+  const playButton = event.target.closest('[data-play-telegram]');
+  if (playButton) {
+    TMD.openVideo(
+      `/api/downloads/${playButton.dataset.downloadId}/telegram-media`,
+      playButton.dataset.mediaTitle || '在线播放',
+      'Telegram 在线视频 · 不写入本地下载目录'
+    );
+    return;
+  }
   const button = event.target.closest('[data-remove-download]');
   if (!button) return;
   button.disabled = true;
@@ -580,6 +617,22 @@ document.getElementById('check-interval-minutes').addEventListener('input', () =
 });
 document.getElementById('next-check-at').addEventListener('input', () => {
   scheduleFormDirty = true;
+});
+
+document.getElementById('check-channels-now').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  button.textContent = '正在请求…';
+  try {
+    const result = await TMD.api('/api/downloads/check-now', { method: 'POST' });
+    renderStatus(result);
+    TMD.toast('已唤醒自动监控，正在检查频道更新', 'success');
+  } catch (err) {
+    TMD.toast(err.message, 'error');
+  } finally {
+    button.disabled = false;
+    button.textContent = '立即检查更新';
+  }
 });
 
 document.getElementById('save-check-schedule').addEventListener('click', async (event) => {
@@ -734,8 +787,8 @@ function syncDownloadControls(data = latestDownloadStatus) {
   const activeCount = Number(data.summary?.active_count ?? (data.active || []).length) || 0;
   const failedCount = Number(data.summary?.failed_count ?? 0) || 0;
   const availability = {
-    start: !['running', 'monitoring', 'paused'].includes(state) && activeCount === 0,
-    pause: ['running', 'monitoring'].includes(state) || activeCount > 0,
+    start: !['running', 'monitoring', 'paused'].includes(state),
+    pause: ['running', 'monitoring'].includes(state),
     resume: ['paused', 'stopped'].includes(state),
     stop: state !== 'stopped' || activeCount > 0,
     retry_failed: failedCount > 0
@@ -769,6 +822,7 @@ document.querySelectorAll('[data-action]').forEach((button) => {
       renderStatus(result);
       if (action === 'retry_failed') {
         const count = Number(result.requeued || 0);
+        if (count) setMonitorTab('active');
         TMD.toast(count ? `已重新排队 ${count} 个失败任务` : '没有可重试的失败任务', count ? 'success' : 'info');
       } else {
         TMD.toast(controlActionMessages[action] || '下载状态已更新', 'success');

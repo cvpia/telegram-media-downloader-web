@@ -4,8 +4,22 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf_token }}">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#f5f5f7">
+  <script>
+    (() => {
+      try {
+        const stored = localStorage.getItem('tmd-theme') || 'system';
+        const preference = ['system', 'light', 'dark'].includes(stored) ? stored : 'system';
+        const resolved = preference === 'system'
+          ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+          : preference;
+        document.documentElement.dataset.theme = resolved;
+        document.documentElement.dataset.themePreference = preference;
+        document.documentElement.style.colorScheme = resolved;
+      } catch (_) {}
+    })();
+  </script>
   <meta name="description" content="Telegram 媒体下载、频道筛选与消息转发的一体化管理台">
   <title>{% block title %}{{ app_name }}{% endblock %}</title>
   <link rel="icon" href="/static/favicon.svg?v={{ app_version }}" type="image/svg+xml">
@@ -42,8 +56,16 @@
   </main>
 
   <footer class="site-footer">
-    <span>{{ app_name }}</span>
-    <span class="version-pill">v{{ app_version }}</span>
+    <div class="site-footer-meta">
+      <span>{{ app_name }}</span>
+      <span class="version-pill">v{{ app_version }}</span>
+    </div>
+    <div class="theme-switcher" role="group" aria-label="全局网页皮肤">
+      <span class="theme-switcher-label">网页皮肤</span>
+      <button type="button" data-theme-choice="system" aria-pressed="false">自动</button>
+      <button type="button" data-theme-choice="light" aria-pressed="false">明亮</button>
+      <button type="button" data-theme-choice="dark" aria-pressed="false">深色</button>
+    </div>
   </footer>
 
   {% if authenticated %}

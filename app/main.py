@@ -88,11 +88,53 @@ class SelectiveGZipMiddleware:
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         path = str(scope.get("path", ""))
         if scope.get("type") == "http" and (
-            path == "/api/events" or path.endswith("/media")
+            path == "/api/events" or path.endswith(("/media", "/telegram-media"))
         ):
             await self.app(scope, receive, send)
             return
         await self.gzip(scope, receive, send)
+
+
+def telegram_media_stream_response(
+    request: Request,
+    stream_factory: Any,
+    media_type: str,
+    total_size: int,
+) -> Response:
+    """Build an inline, range-capable response backed by Telegram bytes."""
+
+    try:
+        start, end, partial = parse_http_byte_range(
+            request.headers.get("range"), total_size
+        )
+    except (TypeError, ValueError):
+        return Response(
+            status_code=416,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes */{total_size}",
+            },
+        )
+
+    length = end - start + 1
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": "inline",
+        "Content-Length": str(length),
+        "Cache-Control": "private, no-store",
+        "X-Accel-Buffering": "no",
+    }
+    if partial:
+        headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
+    status_code = 206 if partial else 200
+    if request.method == "HEAD":
+        return Response(status_code=status_code, media_type=media_type, headers=headers)
+    return StreamingResponse(
+        stream_factory(start, end),
+        status_code=status_code,
+        media_type=media_type,
+        headers=headers,
+    )
 
 
 @dataclass
@@ -195,15 +237,28 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         app.state.services = Services(database, settings, telegram, downloader, bot)
         app.state.runtime = runtime
         logger.info("%s %s started", APP_NAME, APP_VERSION)
-        bot_start_task: asyncio.Task[dict[str, Any]] | None = None
+        bot_start_task: asyncio.Task[None] | None = None
         try:
             if runtime.start_downloader:
-                # Telegram can take a long time to connect when the network is
-                # unavailable. Start it in the background so the local Web UI
-                # and cached library remain available immediately.
+                async def start_background_services() -> None:
+                    # Resume automatic channel monitoring after a restart, then
+                    # start the optional Bot without blocking the Web UI.
+                    if settings.telegram_connected:
+                        try:
+                            await downloader.start()
+                            logger.info("自动频道监控已在启动阶段恢复")
+                        except ValueError as exc:
+                            logger.info("自动频道监控未启动：%s", exc)
+                        except Exception:
+                            logger.exception("自动频道监控启动失败")
+                    try:
+                        await bot.start()
+                    except Exception:
+                        logger.exception("Telegram Bot 启动失败")
+
                 bot_start_task = asyncio.create_task(
-                    bot.start(),
-                    name="telegram-bot-startup",
+                    start_background_services(),
+                    name="background-service-startup",
                 )
                 app.state.bot_start_task = bot_start_task
             yield
@@ -574,37 +629,8 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        try:
-            start, end, partial = parse_http_byte_range(
-                request.headers.get("range"), total_size
-            )
-        except (TypeError, ValueError):
-            return Response(
-                status_code=416,
-                headers={
-                    "Accept-Ranges": "bytes",
-                    "Content-Range": f"bytes */{total_size}",
-                },
-            )
-
-        length = end - start + 1
-        headers = {
-            "Accept-Ranges": "bytes",
-            "Content-Disposition": "inline",
-            "Content-Length": str(length),
-            "Cache-Control": "private, max-age=3600",
-            "X-Accel-Buffering": "no",
-        }
-        if partial:
-            headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
-        status_code = 206 if partial else 200
-        if request.method == "HEAD":
-            return Response(status_code=status_code, media_type=media_type, headers=headers)
-        return StreamingResponse(
-            stream_factory(start, end),
-            status_code=status_code,
-            media_type=media_type,
-            headers=headers,
+        return telegram_media_stream_response(
+            request, stream_factory, media_type, total_size
         )
 
     @app.post(
@@ -861,6 +887,16 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         return result
 
     @app.post(
+        "/api/downloads/check-now",
+        dependencies=[Depends(require_admin), Depends(csrf_header)],
+    )
+    async def check_channels_now(request: Request) -> dict[str, Any]:
+        try:
+            return await service_container(request).downloader.check_now()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post(
         "/api/downloads/{download_id}/retry",
         dependencies=[Depends(require_admin), Depends(csrf_header)],
     )
@@ -869,6 +905,41 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
             return await service_container(request).downloader.retry_download(download_id)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.api_route(
+        "/api/downloads/{download_id}/telegram-media",
+        methods=["GET", "HEAD"],
+        dependencies=[Depends(require_admin)],
+    )
+    async def download_telegram_media(download_id: int, request: Request) -> Response:
+        """Stream the original Telegram media without writing it to downloads."""
+
+        services = service_container(request)
+        record = services.database.get_download(download_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="下载记录不存在")
+        if record.get("media_type") not in {
+            "video",
+            "video_note",
+            "animation",
+            "audio",
+            "voice",
+        }:
+            raise HTTPException(status_code=409, detail="该媒体不支持在线播放")
+        if not services.settings.telegram_connected:
+            raise HTTPException(status_code=409, detail="请先完成 Telegram 登录")
+        chat = services.database.get_chat(int(record["chat_id"]))
+        if chat is None or not chat.get("chat_ref"):
+            raise HTTPException(status_code=404, detail="频道信息不存在")
+        try:
+            stream_factory, media_type, total_size = await services.telegram.get_message_media_stream(
+                str(chat["chat_ref"]), int(record["message_id"])
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return telegram_media_stream_response(
+            request, stream_factory, media_type, total_size
+        )
 
     @app.get(
         "/api/downloads/{download_id}/media",

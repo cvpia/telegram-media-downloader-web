@@ -246,6 +246,29 @@ def test_single_requeue_only_accepts_abnormal_downloads(tmp_path: Path):
     assert database.requeue_download(record_id) is True
 
 
+def test_pending_downloads_lists_only_queue_records(tmp_path: Path):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    chat = database.upsert_chat("@pending", "Pending")
+    downloading_id = database.create_download(
+        chat["id"], "Pending", 21, "/downloads/downloading.mp4", "video", 100
+    )
+    retry_id = database.create_download(
+        chat["id"], "Pending", 22, "/downloads/retry.mp4", "video", 100
+    )
+    completed_id = database.create_download(
+        chat["id"], "Pending", 23, "/downloads/done.mp4", "video", 100
+    )
+    database.update_download(retry_id, status="failed", error="network")
+    assert database.requeue_download(retry_id) is True
+    database.update_download(completed_id, status="completed", downloaded_size=100)
+
+    pending = database.pending_downloads()
+
+    assert {item["id"] for item in pending} == {downloading_id, retry_id}
+    assert next(item for item in pending if item["id"] == retry_id)["status"] == "retry_wait"
+
+
 def test_get_download_by_message_preserves_terminal_history(tmp_path: Path):
     database = Database(tmp_path / "app.db")
     database.initialize()

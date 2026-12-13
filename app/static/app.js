@@ -3,6 +3,48 @@
   const pendingControllers = new Set();
   let toastTimer = null;
 
+  const themeKey = 'tmd-theme';
+  const themeMedia = window.matchMedia?.('(prefers-color-scheme: dark)');
+  const themeButtons = [...document.querySelectorAll('[data-theme-choice]')];
+
+  function storedThemePreference() {
+    try {
+      const value = localStorage.getItem(themeKey) || 'system';
+      return ['system', 'light', 'dark'].includes(value) ? value : 'system';
+    } catch (_) {
+      return 'system';
+    }
+  }
+
+  function applyTheme(preference = storedThemePreference(), { persist = false } = {}) {
+    const choice = ['system', 'light', 'dark'].includes(preference) ? preference : 'system';
+    const resolved = choice === 'system'
+      ? (themeMedia?.matches ? 'dark' : 'light')
+      : choice;
+    const root = document.documentElement;
+    root.dataset.theme = resolved;
+    root.dataset.themePreference = choice;
+    root.style.colorScheme = resolved;
+    const themeColor = document.querySelector('meta[name="theme-color"]');
+    if (themeColor) themeColor.content = resolved === 'dark' ? '#0b0e14' : '#f5f5f7';
+    themeButtons.forEach((button) => {
+      const selected = button.dataset.themeChoice === choice;
+      button.classList.toggle('active', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    });
+    if (persist) {
+      try { localStorage.setItem(themeKey, choice); } catch (_) {}
+    }
+  }
+
+  themeButtons.forEach((button) => {
+    button.addEventListener('click', () => applyTheme(button.dataset.themeChoice, { persist: true }));
+  });
+  themeMedia?.addEventListener?.('change', () => {
+    if (storedThemePreference() === 'system') applyTheme('system');
+  });
+  applyTheme();
+
   function escapeHtml(value) {
     return String(value ?? '').replace(/[&<>'"]/g, (character) => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'

@@ -839,6 +839,24 @@ class Database:
             )
             return max(0, cursor.rowcount)
 
+    def pending_downloads(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return records waiting for a transfer slot or a manual retry."""
+
+        limit = max(1, min(int(limit), 500))
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM downloads
+                WHERE status IN ('downloading', 'retry_wait')
+                ORDER BY CASE status WHEN 'downloading' THEN 0 ELSE 1 END,
+                         COALESCE(retry_requested_at, started_at) ASC,
+                         id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def recent_downloads(
         self,
         limit: int = 100,

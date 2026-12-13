@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,6 +10,8 @@ from fastapi.testclient import TestClient
 
 from app.bot_service import BotService
 from app.config import RuntimeConfig
+from app.database import Database
+from app.downloader import DownloaderService
 from app.main import create_app
 from app.version import APP_VERSION
 from tests.conftest import get_csrf, initialize_admin
@@ -40,6 +43,36 @@ def test_web_ui_starts_while_telegram_startup_is_blocked(tmp_path: Path, monkeyp
         response = test_client.get("/health")
         assert response.status_code == 200
         assert application.state.bot_start_task.done() is False
+
+
+def test_startup_restores_automatic_channel_monitor(tmp_path: Path, monkeypatch):
+    runtime = RuntimeConfig(
+        data_dir=tmp_path / "restart-data",
+        download_dir=tmp_path / "restart-downloads",
+        csrf_enabled=True,
+        start_downloader=True,
+    )
+    runtime.ensure_directories()
+    database = Database(runtime.database_path)
+    database.initialize()
+    database.set_setting("telegram_logged_in", True)
+    database.upsert_chat("@restart_demo", "Restart Demo")
+    monitor_started = threading.Event()
+
+    async def fake_downloader_start(self):
+        monitor_started.set()
+        self.state = "monitoring"
+        return self.snapshot()
+
+    async def fake_bot_start(self):
+        return {}
+
+    monkeypatch.setattr(DownloaderService, "start", fake_downloader_start)
+    monkeypatch.setattr(BotService, "start", fake_bot_start)
+    application = create_app(runtime)
+
+    with TestClient(application):
+        assert monitor_started.wait(timeout=2), "automatic monitor was not restored"
 
 
 def test_index_redirects_to_home_and_setup(client: TestClient):
@@ -512,6 +545,11 @@ def test_preferred_source_queue_delete_and_single_retry_api(
     assert "data-retry-download" in dashboard.text
     assert 'id="next-check-at"' in dashboard.text
     assert 'id="save-check-schedule"' in dashboard.text
+    assert 'id="check-channels-now"' in dashboard.text
+    assert 'id="stat-last-check"' in dashboard.text
+    assert "立即检查更新" in dashboard.text
+    assert "data-play-telegram" in dashboard.text
+    assert "Telegram 在线视频 · 不写入本地下载目录" in dashboard.text
     assert "频道检查计划" in dashboard.text
 
 
@@ -533,6 +571,14 @@ def test_static_assets_and_authenticated_pages_render(client: TestClient):
     assert css_response.status_code == 200
     assert css_response.headers["cache-control"] == "public, max-age=31536000, immutable"
     assert css_response.headers["content-encoding"] == "gzip"
+    css = css_response.text
+    assert ".monitor-grid {" in css
+    assert "grid-template-columns: minmax(0, 1fr);" in css
+    assert "html[data-theme=\"dark\"]" in css
+    assert ".log-level-badge" in css
+    assert "var(--warning-soft)" in css
+    assert ".download-card {" in css
+    assert "content-visibility: visible;" in css
     app_js_response = client.get("/static/app.js")
     assert app_js_response.status_code == 200
     app_js = app_js_response.text
@@ -568,12 +614,16 @@ def test_static_assets_and_authenticated_pages_render(client: TestClient):
     assert "typeof player.play === 'function'" in app_js
     assert "openVideo" in app_js
     assert "openImage" in app_js
+    assert "applyTheme" in app_js
+    assert "prefers-color-scheme: dark" in app_js
     assert "pendingControllers" in app_js
     assert "abortPendingRequests" in app_js
     assert "window.addEventListener('pagehide', abortPendingRequests)" in app_js
     assert 'id="sync-state"' in chats_page.text
     assert "initialDialogCache" in chats_page.text
-    assert "localStorage" not in chats_page.text
+    assert "tmd-theme" in chats_page.text
+    assert 'data-theme-choice="dark"' in chats_page.text
+    assert "全局网页皮肤" in chats_page.text
     assert 'href="/forwarding"' in chats_page.text
     assert "下载监控" in settings_page.text
     assert "配置向导" in settings_page.text
@@ -640,7 +690,12 @@ def test_dashboard_monitoring_page_and_edit_wizard(client: TestClient, monkeypat
     assert 'data-action="resume"' in dashboard.text
     assert 'data-action="stop"' in dashboard.text
     assert 'data-action="retry_failed"' in dashboard.text
+    assert "启动自动监控" in dashboard.text
+    assert "当前队列" in dashboard.text
+    assert "data-play-telegram" in dashboard.text
+    assert "check-channels-now" in dashboard.text
     assert "function syncDownloadControls" in dashboard.text
+    assert "start: !['running', 'monitoring', 'paused'].includes(state)," in dashboard.text
     assert "pendingControlAction" in dashboard.text
     assert "TMD.api('/api/downloads/status')" not in dashboard.text
     assert "当前总下载速度" in dashboard.text
@@ -1129,6 +1184,48 @@ def test_media_preview_direct_download_and_history_api(
     assert "缩略图尚未缓存" in missing_thumbnail.text
 
 
+def test_queued_telegram_media_streams_without_local_file(
+    client: TestClient, monkeypatch, tmp_path: Path
+):
+    initialize_admin(client)
+    services = client.app.state.services
+    chat = services.database.upsert_chat("@stream_demo", "Stream Demo")
+    local_path = tmp_path / "not-created.mp4"
+    record_id = services.database.create_download(
+        chat["id"], "Stream Demo", 88, str(local_path), "video", 8
+    )
+    services.database.update_download(record_id, status="retry_wait")
+    captured = {}
+
+    async def fake_stream(dialog_id, message_id):
+        captured["dialog_id"] = dialog_id
+        captured["message_id"] = message_id
+
+        def stream_range(start, end):
+            async def chunks():
+                yield b"telegram"[start : end + 1]
+
+            return chunks()
+
+        return stream_range, "video/mp4", 8
+
+    monkeypatch.setattr(services.telegram, "get_message_media_stream", fake_stream)
+    monkeypatch.setattr(type(services.settings), "telegram_connected", property(lambda _: True))
+
+    response = client.get(
+        f"/api/downloads/{record_id}/telegram-media",
+        headers={"Range": "bytes=0-3", "Accept-Encoding": "gzip"},
+    )
+
+    assert response.status_code == 206, response.text
+    assert response.content == b"tele"
+    assert response.headers["content-range"] == "bytes 0-3/8"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert "content-encoding" not in response.headers
+    assert captured == {"dialog_id": "@stream_demo", "message_id": 88}
+    assert not local_path.exists()
+
+
 def test_home_library_paginates_twenty_and_lists_every_channel(client: TestClient):
     initialize_admin(client)
     services = client.app.state.services
@@ -1165,6 +1262,28 @@ def test_home_library_paginates_twenty_and_lists_every_channel(client: TestClien
     assert first_page.text.count("class=\"video-library-card\"") == 20
     assert second_page.text.count("class=\"video-library-card\"") == 5
     assert "第 2 / 2 页" in second_page.text
+
+
+def test_check_channels_now_api_wakes_downloader(client: TestClient, monkeypatch):
+    token = initialize_admin(client)
+    downloader = client.app.state.services.downloader
+
+    async def fake_check_now():
+        return {
+            "state": "monitoring",
+            "check_requested": True,
+            "summary": {"active_count": 0},
+            "active": [],
+            "chats": [],
+        }
+
+    monkeypatch.setattr(downloader, "check_now", fake_check_now)
+    response = client.post(
+        "/api/downloads/check-now", headers={"X-CSRF-Token": token}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["check_requested"] is True
 
 
 def test_download_record_retry_returns_existing_record(client: TestClient):

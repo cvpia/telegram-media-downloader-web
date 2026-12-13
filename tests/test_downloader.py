@@ -185,6 +185,7 @@ def test_downloader_snapshot_reports_speed_progress_and_disk(tmp_path: Path):
 
     assert snapshot["summary"] == {
         "active_count": 1,
+        "queued_count": 0,
         "configured_count": 2,
         "enabled_count": 1,
         "total_speed": 1048576.0,
@@ -1821,6 +1822,8 @@ async def test_run_retries_failures_once_then_scans_channels_again(monkeypatch):
     assert requeue_limits[0][1]["max_attempts"] >= 1
     assert calls[1]["current_chat"] == "失败资源重试"
     assert calls[2]["current_chat"] is None
+    assert service.last_check_channels == 1
+    assert service.last_check_finished_at is not None
     assert service.state == "stopped"
 
 
@@ -1999,6 +2002,70 @@ async def test_check_schedule_updates_interval_and_wakes_retry_immediately():
     await asyncio.wait_for(service._wait_for_next_check(), timeout=1)
     assert service._manual_scan_requested is False
     assert service._schedule_event.is_set() is False
+
+
+def test_snapshot_merges_pending_retry_into_current_queue():
+    pending_record = {
+        "id": 41,
+        "chat_id": 3,
+        "chat_title": "Queued Channel",
+        "message_id": 77,
+        "file_name": "queued-video.mp4",
+        "media_type": "video",
+        "downloaded_size": 25,
+        "total_size": 100,
+        "status": "retry_wait",
+        "attempt_count": 0,
+        "next_retry_at": None,
+        "error": None,
+    }
+    database = SimpleNamespace(
+        list_chats=lambda: [],
+        download_counts=lambda: {"retry_wait": 1},
+        download_traffic_bytes=lambda: 25,
+        duplicate_download_count=lambda: 0,
+        pending_downloads=lambda limit: [pending_record],
+    )
+    service = DownloaderService(
+        database,
+        SimpleNamespace(download_dir=lambda: Path.cwd()),
+        telegram=None,
+    )
+
+    snapshot = service.snapshot()
+
+    assert snapshot["summary"]["active_count"] == 1
+    assert snapshot["summary"]["queued_count"] == 1
+    assert snapshot["active"][0]["record_id"] == 41
+    assert snapshot["active"][0]["status"] == "queued"
+    assert snapshot["active"][0]["percent"] == 25.0
+
+
+@pytest.mark.asyncio
+async def test_check_now_wakes_monitor_immediately():
+    chat = {"id": 1, "title": "Demo", "enabled": 1}
+    database = SimpleNamespace(
+        list_chats=lambda: [chat],
+        download_counts=lambda: {},
+        download_traffic_bytes=lambda: 0,
+        duplicate_download_count=lambda: 0,
+    )
+    settings = SimpleNamespace(
+        telegram_connected=True,
+        download_dir=lambda: Path.cwd(),
+    )
+    service = DownloaderService(database, settings, telegram=None)
+    service.state = "monitoring"
+    blocker = asyncio.Event()
+    service._task = asyncio.create_task(blocker.wait())
+
+    result = await service.check_now()
+
+    assert result["check_requested"] is True
+    assert service._schedule_event.is_set() is True
+    assert service._manual_scan_requested is True
+    service._task.cancel()
+    await asyncio.gather(service._task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
