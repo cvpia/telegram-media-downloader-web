@@ -2913,3 +2913,39 @@ def test_downloader_starts_chunk_transfer_conservatively(tmp_path: Path):
     )
 
     assert service._transfer_gate.current_limit == 1
+
+def test_snapshot_places_slot_waiting_active_item_in_queue(tmp_path: Path):
+    database = SimpleNamespace(
+        list_chats=lambda: [],
+        download_counts=lambda: {"downloading": 1},
+        download_traffic_bytes=lambda: 0,
+        duplicate_download_count=lambda: 0,
+        pending_downloads=lambda limit: [],
+    )
+    service = DownloaderService(
+        database,
+        SimpleNamespace(download_dir=lambda: tmp_path),
+        telegram=None,
+    )
+    service._active[71] = {
+        "record_id": 71,
+        "chat": "Bot 收件箱",
+        "message_id": 90,
+        "file_name": "queued.mp4",
+        "media_type": "video",
+        "downloaded": 0,
+        "total": 100,
+        "status": "queued",
+        "slot_acquired": False,
+        "started_at": time.time(),
+        "speed": 0.0,
+        "last_sample_at": time.monotonic() - 5,
+    }
+
+    snapshot = service.snapshot()
+
+    assert snapshot["transferring"] == []
+    assert snapshot["queue"][0]["record_id"] == 71
+    assert snapshot["queue"][0]["status"] == "queued"
+    assert snapshot["summary"]["active_count"] == 0
+    assert snapshot["summary"]["queued_count"] == 1

@@ -49,6 +49,7 @@ def test_release_version_is_consistent_across_distribution_metadata() -> None:
     assert f"当前版本：**{APP_VERSION}**" in readme
     assert f"{IMAGE_NAME}:{APP_VERSION}" in readme
     assert f"image: {IMAGE_NAME}:{APP_VERSION}" in compose
+    assert "subnet: 10.254.250.0/24" in compose
     assert f"## {APP_VERSION}" in changelog
 
 

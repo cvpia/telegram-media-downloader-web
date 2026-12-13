@@ -579,6 +579,11 @@ class DownloaderService:
             item["status"] = "retrying"
             item["retry_seconds"] = round(max(0.0, retry_at - now), 1)
             item["waiting_seconds"] = item["retry_seconds"]
+        elif not bool(item.get("slot_acquired", True)):
+            elapsed = max(0.0, now - sample_at)
+            item["status"] = "queued"
+            item["retry_seconds"] = None
+            item["waiting_seconds"] = round(elapsed)
         else:
             waiting = now - sample_at >= 3 and (
                 total <= 0 or downloaded < total
@@ -655,7 +660,7 @@ class DownloaderService:
             if item.get("record_id")
         }
         for item in active_items:
-            if item.get("status") == "retrying":
+            if item.get("status") in {"queued", "retrying"}:
                 queue.append(item)
             else:
                 transferring.append(item)
@@ -2567,7 +2572,8 @@ class DownloaderService:
             "media_type": media_type,
             "downloaded": start_size,
             "total": total_size,
-            "status": "downloading",
+            "status": "queued",
+            "slot_acquired": False,
             "attempt": min(max_attempts, attempt + 1),
             "max_attempts": max_attempts,
             "retry_at": None,
@@ -2613,6 +2619,7 @@ class DownloaderService:
                 attempt += 1
                 try:
                     async with self._download_slot(priority=download_priority):
+                        active["slot_acquired"] = True
                         if client is None:
                             client = await self.telegram.get_client()
 

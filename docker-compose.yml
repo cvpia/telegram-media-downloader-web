@@ -15,9 +15,18 @@ services:
       - ./data:/data
       - ./downloads:/downloads
     restart: unless-stopped
+    networks:
+      - default
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 15s
+
+networks:
+  default:
+    name: tdmweb_default
+    ipam:
+      config:
+        - subnet: 10.254.250.0/24
