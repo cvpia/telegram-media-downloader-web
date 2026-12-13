@@ -2,7 +2,7 @@
 
 基于 FastAPI 重写的 Telegram 媒体下载器。目标是把原项目需要手工编辑 YAML、进入终端完成首次登录的流程，改成浏览器内一次完成。
 
-当前版本：**3.19.7**
+当前版本：**3.20.0**
 
 ## 功能
 - `/` 直接进入视频首页，未完成配置时自动跳转配置向导；下载监控位于 `/dashboard`
@@ -33,6 +33,9 @@
 - 下载中断后保留临时文件，重新开始时自动恢复未完成任务并从已下载的分块继续传输；超过 6 小时的 0 字节中断记录不会自动恢复
 - 自动重试仅处理有下载进度且未耗尽次数的失败资源；重试等待会释放下载槽，避免旧坏资源阻塞新视频
 - 单文件连续无进度达到总时限后会提前停止自动重试，0 字节媒体失败不会触发全局熔断
+- 下载监控可设置下一次频道检查的北京时间，并可调整每轮自动检查间隔（1 至 1440 分钟）
+- 修复旧失败记录重新加入下载队列后不执行的问题；手动重试会立即唤醒频道扫描，历史 0 字节失败记录也可重新恢复
+- 新增中文可视化运行日志页，支持级别统计、筛选、搜索、分页和自动刷新；日志持久化到 SQLite 并同步写入 data/app.log
 - 最大并发下载数同时作用于频道内与频道间任务，可在 1 至 10 路之间即时调整
 - 单文件失败自动指数退避重试，重试前刷新 Telegram 文件引用并保留分块续传
 - 下载改为有界批处理，连续失败会自动熔断暂停，避免整批队列持续产生错误记录
@@ -127,7 +130,7 @@ Docker Hub 镜像：
 > 默认 Dockerfile 使用 DaoCloud 的 Python 基础镜像和阿里云 PyPI 源；构建时可通过 `PYTHON_IMAGE`、`PIP_INDEX_URL` 覆盖。
 
 ```bash
-docker pull xxoo520zls/telegram-media-downloader-web:3.19.7
+docker pull xxoo520zls/telegram-media-downloader-web:3.20.0
 ```
 
 国内网络可使用 1ms.run 国内加速源拉取同一个镜像：
@@ -135,7 +138,7 @@ docker pull xxoo520zls/telegram-media-downloader-web:3.19.7
 ```bash
 docker pull docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest
 docker tag docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest \
-  xxoo520zls/telegram-media-downloader-web:3.19.7
+  xxoo520zls/telegram-media-downloader-web:3.20.0
 ```
 
 也可以直接使用 Compose 构建并启动（配置中的 `image` 会同步标记本地构建结果）：
@@ -182,7 +185,7 @@ docker run -d \
   -v "$PWD/data:/data" \
   -v "$PWD/downloads:/downloads" \
   --restart unless-stopped \
-  xxoo520zls/telegram-media-downloader-web:3.19.7
+  xxoo520zls/telegram-media-downloader-web:3.20.0
 ```
 
 ## 本地开发

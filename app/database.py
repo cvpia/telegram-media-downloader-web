@@ -16,6 +16,8 @@ def utc_now() -> str:
 
 _UNSET = object()
 DIALOG_CACHE_KEY = "telegram_dialog_cache"
+APP_LOG_RETENTION_LIMIT = 20000
+APP_LOG_MESSAGE_LIMIT = 12000
 
 
 class Database:
@@ -78,6 +80,7 @@ class Database:
             error TEXT,
             error_code TEXT,
             next_retry_at TEXT,
+            retry_requested_at TEXT,
             media_unique_id TEXT,
             content_hash TEXT,
             duplicate_of_id INTEGER,
@@ -93,6 +96,15 @@ class Database:
             created_at TEXT NOT NULL,
             PRIMARY KEY(chat_id, message_id),
             FOREIGN KEY(chat_id) REFERENCES chats(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS app_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            level TEXT NOT NULL,
+            logger TEXT NOT NULL,
+            message TEXT NOT NULL,
+            details TEXT
         );
 
         CREATE TABLE IF NOT EXISTS forward_rules (
@@ -118,6 +130,10 @@ class Database:
             ON downloads(status, started_at DESC);
         CREATE INDEX IF NOT EXISTS idx_forward_rules_enabled
             ON forward_rules(enabled);
+        CREATE INDEX IF NOT EXISTS idx_app_logs_level_id
+            ON app_logs(level, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_app_logs_logger_id
+            ON app_logs(logger, id DESC);
         """
         with self._lock, self._connect() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
@@ -145,6 +161,10 @@ class Database:
                 connection.execute("ALTER TABLE downloads ADD COLUMN error_code TEXT")
             if "next_retry_at" not in download_columns:
                 connection.execute("ALTER TABLE downloads ADD COLUMN next_retry_at TEXT")
+            if "retry_requested_at" not in download_columns:
+                connection.execute(
+                    "ALTER TABLE downloads ADD COLUMN retry_requested_at TEXT"
+                )
             if "media_unique_id" not in download_columns:
                 connection.execute(
                     "ALTER TABLE downloads ADD COLUMN media_unique_id TEXT"
@@ -496,8 +516,9 @@ class Database:
                 INSERT INTO downloads(
                     chat_id, chat_title, message_id, file_name, media_type,
                     total_size, downloaded_size, attempt_count, status,
-                    media_unique_id, content_hash, duplicate_of_id, started_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'downloading', ?, NULL, NULL, ?)
+                    retry_requested_at, media_unique_id, content_hash,
+                    duplicate_of_id, started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'downloading', NULL, ?, NULL, NULL, ?)
                 ON CONFLICT(chat_id, message_id) DO UPDATE SET
                     chat_title = excluded.chat_title,
                     file_name = excluded.file_name,
@@ -510,6 +531,7 @@ class Database:
                     error = NULL,
                     error_code = NULL,
                     next_retry_at = NULL,
+                    retry_requested_at = NULL,
                     finished_at = NULL
                 """,
                 (
@@ -665,11 +687,12 @@ class Database:
                     error = NULL,
                     error_code = NULL,
                     next_retry_at = NULL,
+                    retry_requested_at = ?,
                     attempt_count = 0,
                     finished_at = NULL
                 WHERE id = ? AND status IN ('failed', 'retry_wait')
                 """,
-                (download_id,),
+                (utc_now(), download_id),
             )
         return cursor.rowcount > 0
 
@@ -691,7 +714,8 @@ class Database:
                 seconds=max(0, int(zero_byte_max_age_seconds))
             )
             clauses.append(
-                "(downloaded_size > 0 OR julianday(started_at) >= julianday(?))"
+                "(downloaded_size > 0 OR retry_requested_at IS NOT NULL "
+                "OR julianday(started_at) >= julianday(?))"
             )
             values.append(cutoff.isoformat())
         with self._lock, self._connect() as connection:
@@ -792,7 +816,7 @@ class Database:
         if max_attempts is not None:
             clauses.append("COALESCE(attempt_count, 0) < ?")
             values.append(max(1, int(max_attempts)))
-        values.append(limit)
+        values = [utc_now(), *values, limit]
         with self._lock, self._connect() as connection:
             cursor = connection.execute(
                 f"""
@@ -801,6 +825,7 @@ class Database:
                     error = NULL,
                     error_code = NULL,
                     next_retry_at = NULL,
+                    retry_requested_at = ?,
                     attempt_count = 0,
                     finished_at = NULL
                 WHERE id IN (
@@ -874,3 +899,131 @@ class Database:
                 f"SELECT COUNT(*) AS count FROM downloads{where}", values
             ).fetchone()
         return int(row["count"])
+
+    def append_app_log(
+        self,
+        *,
+        level: str,
+        logger: str,
+        message: str,
+        details: str | None = None,
+    ) -> int:
+        """Persist one application log entry and keep the visual log bounded."""
+
+        created_at = utc_now()
+        normalized_level = str(level or "INFO").upper()
+        normalized_logger = str(logger or "app")[:240]
+        normalized_message = str(message or "")[:APP_LOG_MESSAGE_LIMIT]
+        normalized_details = (
+            str(details)[:APP_LOG_MESSAGE_LIMIT] if details else None
+        )
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO app_logs(created_at, level, logger, message, details)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    created_at,
+                    normalized_level,
+                    normalized_logger,
+                    normalized_message,
+                    normalized_details,
+                ),
+            )
+            log_id = int(cursor.lastrowid)
+            if log_id % 200 == 0:
+                connection.execute(
+                    """
+                    DELETE FROM app_logs
+                    WHERE id <= (
+                        SELECT id FROM app_logs
+                        ORDER BY id DESC
+                        LIMIT 1 OFFSET ?
+                    )
+                    """,
+                    (APP_LOG_RETENTION_LIMIT,),
+                )
+        return log_id
+
+    @staticmethod
+    def _app_log_level_clause(level: str) -> tuple[str, list[Any]]:
+        normalized = str(level or "all").lower()
+        if normalized == "info":
+            return "level = ?", ["INFO"]
+        if normalized == "warning":
+            return "level IN (?, ?)", ["WARNING", "WARN"]
+        if normalized == "error":
+            return "level IN (?, ?)", ["ERROR", "CRITICAL"]
+        return "", []
+
+    def recent_app_logs(
+        self,
+        *,
+        level: str = "all",
+        query: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        values: list[Any] = []
+        level_clause, level_values = self._app_log_level_clause(level)
+        if level_clause:
+            clauses.append(level_clause)
+            values.extend(level_values)
+        search = str(query or "").strip()
+        if search:
+            clauses.append(
+                "(message LIKE ? OR logger LIKE ? OR COALESCE(details, '') LIKE ?)"
+            )
+            pattern = f"%{search}%"
+            values.extend((pattern, pattern, pattern))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        values.extend((max(1, min(int(limit), 200)), max(0, int(offset))))
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT * FROM app_logs {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                values,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def count_app_logs(self, *, level: str = "all", query: str = "") -> int:
+        clauses: list[str] = []
+        values: list[Any] = []
+        level_clause, level_values = self._app_log_level_clause(level)
+        if level_clause:
+            clauses.append(level_clause)
+            values.extend(level_values)
+        search = str(query or "").strip()
+        if search:
+            clauses.append(
+                "(message LIKE ? OR logger LIKE ? OR COALESCE(details, '') LIKE ?)"
+            )
+            pattern = f"%{search}%"
+            values.extend((pattern, pattern, pattern))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                f"SELECT COUNT(*) AS count FROM app_logs {where}", values
+            ).fetchone()
+        return int(row["count"])
+
+    def app_log_counts(self) -> dict[str, int]:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN level = 'INFO' THEN 1 ELSE 0 END) AS info,
+                       SUM(CASE WHEN level IN ('WARNING', 'WARN') THEN 1 ELSE 0 END)
+                           AS warning,
+                       SUM(CASE WHEN level IN ('ERROR', 'CRITICAL') THEN 1 ELSE 0 END)
+                           AS error
+                FROM app_logs
+                """
+            ).fetchone()
+        return {
+            "all": int(row["total"] or 0),
+            "info": int(row["info"] or 0),
+            "warning": int(row["warning"] or 0),
+            "error": int(row["error"] or 0),
+        }

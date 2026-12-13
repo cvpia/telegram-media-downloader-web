@@ -50,6 +50,9 @@ class SettingsUpdate(BaseModel):
     folder_parts: list[str] | None = None
     filename_template: str | None = Field(default=None, max_length=256)
     max_concurrent_downloads: int | None = Field(default=None, ge=1, le=10)
+    channel_check_interval_seconds: int | None = Field(
+        default=None, ge=10, le=86400
+    )
     proxy_url: str | None = Field(default=None, max_length=1024)
 
     @field_validator("media_types")
@@ -186,6 +189,20 @@ class ChatUpdateRequest(BaseModel):
         return value
 
 
+class ChannelCheckScheduleRequest(BaseModel):
+    scheduled_at: datetime | None = None
+    interval_seconds: int | None = Field(default=None, ge=10, le=86400)
+
+    @field_validator("scheduled_at")
+    @classmethod
+    def normalize_scheduled_at(cls, value: datetime | None):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+
 class PreferredDownloadChannelRequest(BaseModel):
     chat_id: int | None = Field(default=None, ge=1)
 
@@ -268,6 +285,8 @@ class AppSettingsResponse(BaseModel):
     folder_parts: list[str]
     filename_template: str
     max_concurrent_downloads: int
+    channel_check_interval_seconds: int = 60
+    next_channel_check_at: str | None = None
     proxy_configured: bool = False
     telegram_connected: bool = False
 

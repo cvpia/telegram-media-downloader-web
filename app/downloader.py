@@ -333,6 +333,9 @@ class DownloaderService:
         self.last_error: str | None = None
         self.current_chat: str | None = None
         self.next_scan_at: float | None = None
+        self._schedule_event = asyncio.Event()
+        self._manual_scan_requested = False
+        self._next_check_override = self._load_next_check_override()
         self._task: asyncio.Task[None] | None = None
         self._active: dict[int, dict[str, Any]] = {}
         self._active_tasks: dict[int, asyncio.Task[Any]] = {}
@@ -355,6 +358,106 @@ class DownloaderService:
     @property
     def library_revision(self) -> int:
         return self._library_revision
+
+    def _configured_check_interval(self) -> float:
+        getter = getattr(self.settings, "channel_check_interval_seconds", None)
+        if not callable(getter):
+            return AUTO_SCAN_INTERVAL_SECONDS
+        try:
+            return max(10.0, float(getter()))
+        except (TypeError, ValueError):
+            return AUTO_SCAN_INTERVAL_SECONDS
+
+    def _load_next_check_override(self) -> float | None:
+        getter = getattr(self.settings, "next_channel_check_at", None)
+        if not callable(getter):
+            return None
+        try:
+            value = getter()
+        except Exception:
+            return None
+        if value is None:
+            return None
+        try:
+            return float(value.timestamp())
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def _clear_next_check_override(self, *, persist: bool = True) -> None:
+        self._next_check_override = None
+        if persist:
+            setter = getattr(self.settings, "set_next_channel_check_at", None)
+            if callable(setter):
+                setter(None)
+
+    def _next_check_target(self) -> float:
+        if self._next_check_override is not None:
+            return self._next_check_override
+        return time.time() + self._configured_check_interval()
+
+    def request_scan_now(self) -> None:
+        """Wake the monitor so a manually queued retry is processed immediately."""
+
+        self._manual_scan_requested = True
+        self._schedule_event.set()
+
+    def update_channel_check_schedule(
+        self,
+        *,
+        scheduled_at: datetime | None = None,
+        interval_seconds: int | None = None,
+        update_scheduled_at: bool = False,
+    ) -> dict[str, Any]:
+        if interval_seconds is not None:
+            setter = getattr(self.settings, "set_channel_check_interval_seconds", None)
+            if callable(setter):
+                setter(int(interval_seconds))
+        if update_scheduled_at:
+            setter = getattr(self.settings, "set_next_channel_check_at", None)
+            if callable(setter):
+                setter(scheduled_at)
+            self._next_check_override = (
+                scheduled_at.timestamp() if scheduled_at is not None else None
+            )
+            if self.state in {"monitoring", "paused"}:
+                self.next_scan_at = self._next_check_override
+        self._schedule_event.set()
+        return self.snapshot()
+
+    async def _wait_for_next_check(self) -> None:
+        """Wait until the configured absolute or interval-based check time."""
+
+        while self.state in {"running", "monitoring", "paused"}:
+            if self.state == "stopped":
+                raise asyncio.CancelledError
+            if self.state == "paused":
+                await asyncio.sleep(0.25)
+                continue
+            target = self._next_check_target()
+            self.next_scan_at = target
+            delay = max(0.0, target - time.time())
+            if delay <= 0:
+                self.next_scan_at = None
+                if self._manual_scan_requested:
+                    self._manual_scan_requested = False
+                    return
+                if self._next_check_override is not None:
+                    self._clear_next_check_override()
+                return
+            try:
+                await asyncio.wait_for(
+                    self._schedule_event.wait(),
+                    timeout=min(delay, 0.5),
+                )
+            except TimeoutError:
+                continue
+            self._schedule_event.clear()
+            if self._manual_scan_requested:
+                self._manual_scan_requested = False
+                self.next_scan_at = None
+                return
+        if self.state == "stopped":
+            raise asyncio.CancelledError
 
     def _preferred_chat_id(self) -> int | None:
         getter = getattr(self.settings, "preferred_download_chat_id", None)
@@ -476,7 +579,14 @@ class DownloaderService:
             "current_chat": self.current_chat,
             "last_error": self.last_error,
             "next_scan_at": self.next_scan_at,
-            "auto_scan_interval": AUTO_SCAN_INTERVAL_SECONDS,
+            "auto_scan_interval": self._configured_check_interval(),
+            "next_check_scheduled_at": (
+                datetime.fromtimestamp(
+                    self._next_check_override, tz=UTC
+                ).isoformat().replace("+00:00", "Z")
+                if self._next_check_override is not None
+                else None
+            ),
             "preferred_chat_id": preferred_chat_id,
             "active": active,
             "chats": chats,
@@ -917,6 +1027,14 @@ class DownloaderService:
         self.state = "running"
         self.last_error = None
         self.next_scan_at = None
+        self._schedule_event.clear()
+        self._manual_scan_requested = False
+        self._next_check_override = self._load_next_check_override()
+        if (
+            self._next_check_override is not None
+            and self._next_check_override <= time.time()
+        ):
+            self._clear_next_check_override()
         self._consecutive_terminal_failures = 0
         self._task = asyncio.create_task(self._run(), name="telegram-downloader")
         return self.snapshot()
@@ -951,6 +1069,8 @@ class DownloaderService:
             result = self.snapshot()
             result["requeued"] = 0
             return result
+        self.request_scan_now()
+        logger.info("已重新排队 %s 个失败下载任务，并立即唤醒频道检查", requeued)
         if self._task and not self._task.done():
             if self.state == "paused":
                 self.state = "running"
@@ -967,6 +1087,8 @@ class DownloaderService:
         requeue = getattr(self.database, "requeue_download", None)
         if not callable(requeue) or not requeue(int(download_id)):
             raise ValueError("该下载记录当前不可重试")
+        self.request_scan_now()
+        logger.info("下载记录 #%s 已重新加入队列，并立即唤醒频道检查", download_id)
         if self._task and not self._task.done():
             if self.state == "paused":
                 self.state = "running"
@@ -1180,14 +1302,11 @@ class DownloaderService:
 
                 self.current_chat = None
                 self.state = "monitoring"
-                self.next_scan_at = time.time() + AUTO_SCAN_INTERVAL_SECONDS
-                await self._sleep_with_control(
-                    AUTO_SCAN_INTERVAL_SECONDS,
-                    respect_control=True,
-                )
-                self.next_scan_at = None
+                await self._wait_for_next_check()
                 if self.state == "monitoring":
                     self.state = "running"
+                if self.state != "running":
+                    break
         except asyncio.CancelledError:
             raise
         except Exception as exc:

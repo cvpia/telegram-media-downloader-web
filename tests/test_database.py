@@ -69,11 +69,13 @@ def test_initialize_migrates_download_retry_columns(tmp_path: Path):
         "attempt_count",
         "error_code",
         "next_retry_at",
+        "retry_requested_at",
         "media_unique_id",
         "content_hash",
         "duplicate_of_id",
     } <= columns
     assert "download_exclusions" in tables
+    assert "app_logs" in tables
 
     record = database.get_download(1)
     assert record is not None
@@ -358,6 +360,75 @@ def test_resumable_downloads_skips_stale_zero_byte_records(tmp_path: Path):
     )
 
     assert [record["id"] for record in records] == [partial, recent_zero]
+
+
+def test_manual_requeue_makes_stale_zero_byte_download_resumable(
+    tmp_path: Path,
+):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    chat = database.upsert_chat("@manual-retry", "Manual Retry")
+    record_id = database.create_download(
+        chat["id"], "Manual Retry", 9, "/downloads/retry.mp4", "video", 100
+    )
+    database.update_download(record_id, status="failed", error="network")
+    with sqlite3.connect(database.path) as connection:
+        connection.execute(
+            "UPDATE downloads SET started_at = ? WHERE id = ?",
+            ((datetime.now(UTC) - timedelta(days=2)).isoformat(), record_id),
+        )
+
+    assert database.resumable_downloads(
+        chat["id"], zero_byte_max_age_seconds=3600
+    ) == []
+    assert database.requeue_download(record_id) is True
+    retried = database.get_download(record_id)
+    assert retried is not None
+    assert retried["retry_requested_at"] is not None
+    assert [
+        record["id"]
+        for record in database.resumable_downloads(
+            chat["id"], zero_byte_max_age_seconds=3600
+        )
+    ] == [record_id]
+
+    database.create_download(
+        chat["id"], "Manual Retry", 9, "/downloads/retry.mp4", "video", 100
+    )
+    restarted = database.get_download(record_id)
+    assert restarted is not None
+    assert restarted["status"] == "downloading"
+    assert restarted["retry_requested_at"] is None
+
+
+def test_app_logs_round_trip_and_counts(tmp_path: Path):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+
+    database.append_app_log(
+        level="INFO", logger="app.main", message="Telegram Media Downloader 3.20.0 started"
+    )
+    database.append_app_log(
+        level="WARNING", logger="app.downloader", message="频道扫描失败"
+    )
+    database.append_app_log(
+        level="ERROR",
+        logger="app.telegram_manager",
+        message="连接失败",
+        details="Traceback: timeout",
+    )
+
+    records = database.recent_app_logs(limit=10)
+    assert [record["level"] for record in records] == ["ERROR", "WARNING", "INFO"]
+    assert database.count_app_logs(level="warning") == 1
+    assert database.count_app_logs(level="error", query="timeout") == 1
+    assert database.count_app_logs(query="频道") == 1
+    assert database.app_log_counts() == {
+        "all": 3,
+        "info": 1,
+        "warning": 1,
+        "error": 1,
+    }
 
 
 def test_automatic_requeue_skips_zero_byte_and_exhausted_failures(tmp_path: Path):

@@ -1019,3 +1019,75 @@ h1 { letter-spacing: -0.055em; }
 @media (max-width: 420px) {
   .video-card-grid { grid-template-columns: 1fr; }
 }
+
+/* Channel check schedule */
+.check-schedule-card { padding: 22px; }
+.check-schedule-form { display: grid; gap: 12px; margin-top: 14px; }
+.check-schedule-form label { display: grid; gap: 6px; font-size: .76rem; color: var(--muted); }
+.check-schedule-form input { width: 100%; }
+.check-schedule-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.check-schedule-help { display: block; margin-top: 12px; line-height: 1.55; }
+
+/* Chinese runtime log console */
+.log-page-heading code { white-space: nowrap; }
+.log-stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+.log-stat-card { padding: 20px 22px; border: 1px solid var(--line); border-radius: 20px; background: rgba(255,255,255,.8); box-shadow: var(--shadow-soft); }
+.log-stat-card span, .log-stat-card small { display: block; color: var(--muted); font-size: .72rem; }
+.log-stat-card strong { display: block; margin: 7px 0 5px; font-size: 2rem; line-height: 1; letter-spacing: -.05em; }
+.log-stat-card.is-info strong { color: var(--primary); }
+.log-stat-card.is-warning strong { color: var(--warning); }
+.log-stat-card.is-error strong { color: var(--danger); }
+.log-console-panel { padding: 0; overflow: hidden; background: #10131a; border-color: rgba(255,255,255,.08); box-shadow: 0 24px 70px rgba(13,17,28,.2); }
+.log-toolbar { display: flex; align-items: center; gap: 12px; padding: 16px 18px; border-bottom: 1px solid rgba(255,255,255,.08); background: #151923; }
+.log-level-filters { display: flex; gap: 4px; padding: 4px; border-radius: 999px; background: rgba(255,255,255,.06); }
+.log-level-filter { padding: 7px 12px; border: 0; border-radius: 999px; background: transparent; color: #98a4b7; font-size: .75rem; font-weight: 650; cursor: pointer; }
+.log-level-filter:hover { color: #eef4ff; }
+.log-level-filter.active { background: #eef4ff; color: #111827; }
+.log-search { display: flex; flex: 1; gap: 8px; min-width: 220px; }
+.log-search input { flex: 1; min-width: 0; border-color: rgba(255,255,255,.12); background: rgba(255,255,255,.06); color: #eef4ff; }
+.log-search input::placeholder { color: #728096; }
+.log-search .button { border-color: rgba(255,255,255,.13); color: #dce6f5; }
+.log-auto-refresh { display: inline-flex; align-items: center; gap: 7px; color: #9aa8bb; font-size: .74rem; white-space: nowrap; }
+.log-auto-refresh input { accent-color: #5ea2ff; }
+.log-console-head { display: flex; justify-content: space-between; gap: 12px; padding: 11px 20px; border-bottom: 1px solid rgba(255,255,255,.07); color: #7f8ba0; font-size: .68rem; letter-spacing: .08em; text-transform: uppercase; }
+.log-list { min-height: 360px; max-height: 68vh; overflow-y: auto; background: #10131a; }
+.log-entry { display: grid; grid-template-columns: 66px minmax(0, 1fr); gap: 14px; padding: 16px 20px; border-bottom: 1px solid rgba(255,255,255,.065); color: #dbe6f5; }
+.log-entry:hover { background: rgba(255,255,255,.025); }
+.log-entry-rail { padding-top: 1px; }
+.log-level-badge { display: inline-flex; min-width: 48px; justify-content: center; padding: 3px 7px; border-radius: 6px; background: rgba(94,162,255,.13); color: #76b3ff; font-size: .66rem; font-weight: 700; }
+.log-level-warning .log-level-badge { background: rgba(255,184,77,.13); color: #ffc15e; }
+.log-level-error .log-level-badge, .log-level-critical .log-level-badge { background: rgba(255,103,103,.14); color: #ff7979; }
+.log-entry-content { min-width: 0; }
+.log-entry-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; color: #78869b; font-size: .68rem; }
+.log-entry-meta code { padding: 0; background: transparent; color: #65738a; font-size: .66rem; }
+.log-module { color: #9fb8d9; font-weight: 650; }
+.log-entry-content > p { margin: 7px 0 0; color: #e8eef8; font-size: .82rem; line-height: 1.65; overflow-wrap: anywhere; }
+.log-entry details { margin-top: 9px; color: #8d9aaf; font-size: .7rem; }
+.log-entry summary { width: fit-content; cursor: pointer; color: #7faee8; }
+.log-entry pre { margin: 8px 0 0; padding: 11px 12px; overflow-x: auto; border: 1px solid rgba(255,255,255,.08); border-radius: 9px; background: rgba(0,0,0,.25); color: #c3ccda; font: .68rem/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-list .empty-state { color: #8390a5; }
+.log-load-error { color: #ff8b8b !important; }
+.log-pagination { margin: 0; padding: 14px 18px; border: 0; border-top: 1px solid rgba(255,255,255,.08); border-radius: 0; background: #151923; color: #8795aa; }
+.log-pagination .button { border-color: rgba(255,255,255,.13); color: #dce6f5; }
+.log-pagination input { border-color: rgba(255,255,255,.13); background: rgba(255,255,255,.06); color: #eef4ff; }
+
+@media (max-width: 960px) {
+  .log-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .log-toolbar { align-items: stretch; flex-wrap: wrap; }
+  .log-search { order: 3; width: 100%; }
+}
+
+@media (max-width: 680px) {
+  .check-schedule-card { padding: 18px; }
+  .log-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .log-stat-card { padding: 16px; }
+  .log-stat-card strong { font-size: 1.65rem; }
+  .log-toolbar { padding: 13px; }
+  .log-level-filters { width: 100%; overflow-x: auto; }
+  .log-level-filter { flex: 1 0 auto; }
+  .log-auto-refresh { margin-left: auto; }
+  .log-search .button { padding-inline: 13px; }
+  .log-entry { grid-template-columns: 1fr; gap: 7px; padding: 14px; }
+  .log-entry-rail { padding: 0; }
+  .log-pagination { padding: 13px; }
+}

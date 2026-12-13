@@ -40,11 +40,12 @@ from app.bot_service import BotService
 from app.config import PROJECT_ROOT, RuntimeConfig
 from app.database import Database
 from app.downloader import DownloaderService
-from app.logging_config import configure_logging
+from app.logging_config import configure_logging, present_log_record
 from app.network import NetworkTestError, test_network_connection
 from app.schemas import (
     AdminSetupRequest,
     ChatCreateRequest,
+    ChannelCheckScheduleRequest,
     ChatBulkCreateRequest,
     ChatUpdateRequest,
     FilterValidateRequest,
@@ -173,7 +174,6 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        configure_logging()
         database = Database(runtime.database_path)
         if runtime.database_path.exists():
             try:
@@ -181,6 +181,7 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
             except Exception:
                 logger.exception("Failed to back up SQLite database before startup")
         database.initialize()
+        configure_logging(runtime.log_path, database)
         settings = SettingsService(database, cipher, runtime.download_dir)
         telegram = TelegramManager(settings, runtime.session_dir)
         downloader = DownloaderService(database, settings, telegram)
@@ -365,6 +366,7 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         await services.downloader.refresh_concurrency_limit()
+        services.downloader.update_channel_check_schedule()
         await services.bot.restart()
         return result
 
@@ -956,6 +958,61 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
     async def download_status(request: Request) -> dict[str, Any]:
         return service_container(request).downloader.snapshot()
 
+    @app.put(
+        "/api/downloads/check-schedule",
+        dependencies=[Depends(require_admin), Depends(csrf_header)],
+    )
+    async def update_download_check_schedule(
+        payload: ChannelCheckScheduleRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        downloader = service_container(request).downloader
+        update_scheduled_at = "scheduled_at" in payload.model_fields_set
+        result = downloader.update_channel_check_schedule(
+            scheduled_at=payload.scheduled_at,
+            interval_seconds=payload.interval_seconds,
+            update_scheduled_at=update_scheduled_at,
+        )
+        logger.info(
+            "频道检查计划已更新：间隔 %s 秒，下次检查 %s",
+            int(result.get("auto_scan_interval") or 0),
+            payload.scheduled_at.isoformat() if payload.scheduled_at else "按自动间隔",
+        )
+        return result
+
+    @app.get("/api/logs", dependencies=[Depends(require_admin)])
+    async def application_logs(
+        request: Request,
+        page: int = 1,
+        page_size: int = 50,
+        level: str = "all",
+        q: str = "",
+    ) -> dict[str, Any]:
+        if level not in {"all", "info", "warning", "error"}:
+            raise HTTPException(status_code=422, detail="日志级别筛选无效")
+        page_size = max(10, min(int(page_size), 100))
+        page = max(1, int(page))
+        query = str(q or "").strip()[:200]
+        database = service_container(request).database
+        total = database.count_app_logs(level=level, query=query)
+        pages = max(1, (total + page_size - 1) // page_size)
+        page = min(page, pages)
+        offset = (page - 1) * page_size
+        records = database.recent_app_logs(
+            level=level,
+            query=query,
+            limit=page_size,
+            offset=offset,
+        )
+        return {
+            "page": page,
+            "pages": pages,
+            "page_size": page_size,
+            "total": total,
+            "counts": database.app_log_counts(),
+            "items": [present_log_record(record) for record in records],
+        }
+
     @app.post(
         "/api/downloads/{action}",
         dependencies=[Depends(require_admin), Depends(csrf_header)],
@@ -1112,6 +1169,21 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
             request=request,
             name="login.html",
             context=page_context(request, page="login"),
+        )
+
+    @app.get("/logs", response_class=HTMLResponse)
+    async def logs_page(request: Request):
+        services = service_container(request)
+        if not request.session.get("authenticated"):
+            return RedirectResponse("/login", status_code=303)
+        return templates.TemplateResponse(
+            request=request,
+            name="logs.html",
+            context=page_context(
+                request,
+                page="logs",
+                log_counts=services.database.app_log_counts(),
+            ),
         )
 
     @app.get("/settings", response_class=HTMLResponse)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1948,6 +1948,93 @@ async def test_stop_cancels_direct_download_tasks(tmp_path: Path):
     assert result["state"] == "stopped"
     assert direct_task.cancelled()
     assert direct_task not in service._direct_tasks
+
+
+@pytest.mark.asyncio
+async def test_check_schedule_updates_interval_and_wakes_retry_immediately():
+    persisted = {"interval": 60, "next": None}
+
+    class FakeSettings:
+        telegram_connected = True
+
+        def channel_check_interval_seconds(self):
+            return persisted["interval"]
+
+        def set_channel_check_interval_seconds(self, value):
+            persisted["interval"] = value
+
+        def next_channel_check_at(self):
+            return persisted["next"]
+
+        def set_next_channel_check_at(self, value):
+            persisted["next"] = value
+
+        def download_dir(self):
+            return Path.cwd()
+
+    database = SimpleNamespace(
+        list_chats=lambda: [],
+        download_counts=lambda: {},
+        download_traffic_bytes=lambda: 0,
+        duplicate_download_count=lambda: 0,
+    )
+    service = DownloaderService(database, FakeSettings(), telegram=None)
+    service.state = "monitoring"
+    scheduled_at = datetime.now(UTC) + timedelta(hours=2)
+
+    result = service.update_channel_check_schedule(
+        scheduled_at=scheduled_at,
+        interval_seconds=300,
+        update_scheduled_at=True,
+    )
+
+    assert persisted["interval"] == 300
+    assert persisted["next"] == scheduled_at
+    assert result["auto_scan_interval"] == 300
+    assert result["next_check_scheduled_at"] == scheduled_at.isoformat().replace(
+        "+00:00", "Z"
+    )
+
+    service.request_scan_now()
+    await asyncio.wait_for(service._wait_for_next_check(), timeout=1)
+    assert service._manual_scan_requested is False
+    assert service._schedule_event.is_set() is False
+
+
+@pytest.mark.asyncio
+async def test_retry_download_wakes_monitor_immediately():
+    class FakeDatabase:
+        def requeue_download(self, download_id):
+            return download_id == 7
+
+        def list_chats(self):
+            return []
+
+        def download_counts(self):
+            return {}
+
+        def download_traffic_bytes(self):
+            return 0
+
+        def duplicate_download_count(self):
+            return 0
+
+    settings = SimpleNamespace(
+        telegram_connected=True,
+        download_dir=lambda: Path.cwd(),
+    )
+    service = DownloaderService(FakeDatabase(), settings, telegram=None)
+    service.state = "monitoring"
+    blocker = asyncio.Event()
+    service._task = asyncio.create_task(blocker.wait())
+
+    result = await service.retry_download(7)
+
+    assert result["requeued"] == 1
+    assert service._schedule_event.is_set() is True
+    assert service._manual_scan_requested is True
+    service._task.cancel()
+    await asyncio.gather(service._task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

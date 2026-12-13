@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,9 @@ DEFAULT_FILE_FORMATS = {
 }
 DEFAULT_FOLDER_PARTS = ["chat_title", "year", "month", "media_type"]
 DEFAULT_FILENAME_TEMPLATE = "{message_id} - {file_name}"
+DEFAULT_CHANNEL_CHECK_INTERVAL_SECONDS = 60
+MIN_CHANNEL_CHECK_INTERVAL_SECONDS = 10
+MAX_CHANNEL_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 ENCRYPTED_KEYS = {"api_hash", "bot_token", "proxy_url"}
 
 
@@ -112,6 +116,51 @@ class SettingsService:
     def max_concurrent_downloads(self) -> int:
         return int(self._get("max_concurrent_downloads", 3))
 
+    def channel_check_interval_seconds(self) -> int:
+        try:
+            configured = int(
+                self._get(
+                    "channel_check_interval_seconds",
+                    DEFAULT_CHANNEL_CHECK_INTERVAL_SECONDS,
+                )
+            )
+        except (TypeError, ValueError):
+            configured = DEFAULT_CHANNEL_CHECK_INTERVAL_SECONDS
+        return max(
+            MIN_CHANNEL_CHECK_INTERVAL_SECONDS,
+            min(configured, MAX_CHANNEL_CHECK_INTERVAL_SECONDS),
+        )
+
+    def next_channel_check_at(self) -> datetime | None:
+        value = self._get("next_channel_check_at")
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+
+    def set_next_channel_check_at(self, value: datetime | None) -> None:
+        if value is None:
+            self._set("next_channel_check_at", None)
+            return
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        self._set(
+            "next_channel_check_at",
+            value.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        )
+
+    def set_channel_check_interval_seconds(self, seconds: int) -> None:
+        normalized = max(
+            MIN_CHANNEL_CHECK_INTERVAL_SECONDS,
+            min(int(seconds), MAX_CHANNEL_CHECK_INTERVAL_SECONDS),
+        )
+        self._set("channel_check_interval_seconds", normalized)
+
     def preferred_download_chat_id(self) -> int | None:
         value = self._get("preferred_download_chat_id")
         try:
@@ -135,6 +184,12 @@ class SettingsService:
             "folder_parts": self.folder_parts(),
             "filename_template": self.filename_template(),
             "max_concurrent_downloads": self.max_concurrent_downloads(),
+            "channel_check_interval_seconds": self.channel_check_interval_seconds(),
+            "next_channel_check_at": (
+                self.next_channel_check_at().isoformat().replace("+00:00", "Z")
+                if self.next_channel_check_at()
+                else None
+            ),
             "proxy_configured": bool(self.get_proxy_url()),
             "telegram_connected": self.telegram_connected,
         }
@@ -165,6 +220,13 @@ class SettingsService:
             and values["max_concurrent_downloads"] is not None
         ):
             self._set("max_concurrent_downloads", int(values["max_concurrent_downloads"]))
+        if (
+            "channel_check_interval_seconds" in values
+            and values["channel_check_interval_seconds"] is not None
+        ):
+            self.set_channel_check_interval_seconds(
+                int(values["channel_check_interval_seconds"])
+            )
         if "proxy_url" in values:
             proxy_url = str(values["proxy_url"] or "").strip()
             self._set("proxy_url", proxy_url)
@@ -195,6 +257,12 @@ class SettingsService:
             "file_path_prefix": self.folder_parts(),
             "file_name_prefix": self.filename_template(),
             "max_download_task": self.max_concurrent_downloads(),
+            "channel_check_interval_seconds": self.channel_check_interval_seconds(),
+            "next_channel_check_at": (
+                self.next_channel_check_at().isoformat().replace("+00:00", "Z")
+                if self.next_channel_check_at()
+                else None
+            ),
             "proxy_url": self.get_proxy_url(),
         }
         return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
@@ -222,6 +290,10 @@ class SettingsService:
             update_data["filename_template"] = data["file_name_prefix"]
         if data.get("max_download_task"):
             update_data["max_concurrent_downloads"] = int(data["max_download_task"])
+        if data.get("channel_check_interval_seconds"):
+            update_data["channel_check_interval_seconds"] = int(
+                data["channel_check_interval_seconds"]
+            )
         if data.get("proxy_url"):
             update_data["proxy_url"] = str(data["proxy_url"])
         elif isinstance(data.get("proxy"), dict):

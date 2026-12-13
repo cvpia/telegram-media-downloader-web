@@ -53,6 +53,19 @@
       <div class="system-row"><span>下载服务</span><strong class="state-value" id="stat-state">待机</strong></div>
       <div class="system-row"><span>Telegram</span><strong class="connection-value {{ 'is-online' if telegram_connected else '' }}" id="stat-telegram">{{ '已连接' if telegram_connected else '未登录' }}</strong></div>
       <div class="system-row"><span>启用来源</span><strong id="stat-chats">0</strong></div>
+      <div class="system-row"><span>下次频道检查</span><strong id="stat-next-check">—</strong></div>
+    </article>
+    <article class="panel check-schedule-card">
+      <div class="panel-heading"><div><h2>频道检查计划</h2><p class="muted">指定下一次检查时间，或修改自动检查间隔</p></div><span class="tag" id="check-schedule-tag">自动</span></div>
+      <div class="check-schedule-form">
+        <label><span>自动检查间隔（分钟）</span><input id="check-interval-minutes" type="number" min="1" max="1440" step="1" inputmode="numeric" value="1"></label>
+        <label><span>下一次检查时间（北京时间）</span><input id="next-check-at" type="datetime-local" step="60"></label>
+      </div>
+      <div class="check-schedule-actions">
+        <button class="button button-primary button-small" id="save-check-schedule" type="button">保存检查计划</button>
+        <button class="button button-ghost button-small" id="clear-check-schedule" type="button">恢复自动间隔</button>
+      </div>
+      <small class="check-schedule-help" id="check-schedule-help">未指定固定时间时，每轮任务结束后按自动间隔检查。</small>
     </article>
     <article class="panel resource-card">
       <div class="panel-heading"><div><h2>存储资源</h2><p class="muted">下载目录所在磁盘</p></div><span class="resource-icon" aria-hidden="true">⌂</span></div>
@@ -207,6 +220,65 @@ function formatBeijingTime(value) {
       .map((part) => [part.type, part.value])
   );
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
+function utcToBeijingInput(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const parts = Object.fromEntries(
+    beijingTimeFormatter.formatToParts(date)
+      .filter((part) => part.type !== 'literal')
+      .map((part) => [part.type, part.value])
+  );
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+}
+
+function beijingInputToUtcIso(value) {
+  if (!value) return null;
+  const date = new Date(`${value}:00+08:00`);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+let scheduleFormDirty = false;
+
+function renderCheckSchedule(data) {
+  const scheduleAt = Number(data.next_scan_at);
+  let nextText = '—';
+  if (Number.isFinite(scheduleAt) && scheduleAt > 0) {
+    nextText = formatBeijingTime(new Date(scheduleAt * 1000));
+  } else if (data.state === 'running') {
+    nextText = '正在扫描';
+  } else if (data.state === 'stopped') {
+    nextText = '服务未启动';
+  }
+  setText(document.getElementById('stat-next-check'), nextText);
+
+  const intervalInput = document.getElementById('check-interval-minutes');
+  const intervalSeconds = Number(data.auto_scan_interval) || 60;
+  if (intervalInput && !scheduleFormDirty && document.activeElement !== intervalInput) {
+    intervalInput.value = String(Math.max(1, Math.round(intervalSeconds / 60)));
+  }
+
+  const scheduledInput = document.getElementById('next-check-at');
+  if (scheduledInput && !scheduleFormDirty && document.activeElement !== scheduledInput) {
+    scheduledInput.value = utcToBeijingInput(data.next_check_scheduled_at);
+  }
+
+  const manual = Boolean(data.next_check_scheduled_at);
+  const tag = document.getElementById('check-schedule-tag');
+  if (tag) {
+    tag.textContent = manual ? '指定时间' : (data.state === 'running' ? '扫描中' : '自动间隔');
+    tag.classList.toggle('tag-waiting', manual);
+  }
+  setText(
+    document.getElementById('check-schedule-help'),
+    manual
+      ? `已指定下一次检查：${formatBeijingTime(data.next_check_scheduled_at)}。检查完成后自动恢复间隔计划。`
+      : `未指定固定时间时，每轮任务结束后 ${Math.max(1, Math.round(intervalSeconds / 60))} 分钟检查一次。`
+  );
+  const clearButton = document.getElementById('clear-check-schedule');
+  if (clearButton) clearButton.disabled = !manual;
 }
 
 function progressPercent(item) {
@@ -503,6 +575,66 @@ document.getElementById('active-list').addEventListener('click', (event) => {
     .finally(() => { button.disabled = false; });
 });
 
+document.getElementById('check-interval-minutes').addEventListener('input', () => {
+  scheduleFormDirty = true;
+});
+document.getElementById('next-check-at').addEventListener('input', () => {
+  scheduleFormDirty = true;
+});
+
+document.getElementById('save-check-schedule').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  const intervalMinutes = Number(document.getElementById('check-interval-minutes').value);
+  if (!Number.isFinite(intervalMinutes) || intervalMinutes < 1 || intervalMinutes > 1440) {
+    TMD.toast('检查间隔请输入 1 至 1440 分钟', 'error');
+    return;
+  }
+  const body = { interval_seconds: Math.round(intervalMinutes * 60) };
+  const scheduledInput = document.getElementById('next-check-at').value;
+  if (scheduledInput) {
+    body.scheduled_at = beijingInputToUtcIso(scheduledInput);
+    if (!body.scheduled_at) {
+      TMD.toast('下一次检查时间格式无效', 'error');
+      return;
+    }
+  }
+  button.disabled = true;
+  try {
+    const result = await TMD.api('/api/downloads/check-schedule', {
+      method: 'PUT',
+      body
+    });
+    scheduleFormDirty = false;
+    renderStatus(result);
+    TMD.toast(
+      body.scheduled_at ? '频道检查计划已保存，将按指定时间执行' : '自动检查间隔已保存',
+      'success'
+    );
+  } catch (err) {
+    TMD.toast(err.message, 'error');
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.getElementById('clear-check-schedule').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const result = await TMD.api('/api/downloads/check-schedule', {
+      method: 'PUT',
+      body: { scheduled_at: null }
+    });
+    scheduleFormDirty = false;
+    renderStatus(result);
+    TMD.toast('已恢复自动检查间隔', 'success');
+  } catch (err) {
+    TMD.toast(err.message, 'error');
+  } finally {
+    button.disabled = false;
+  }
+});
+
 document.getElementById('save-preferred-source').addEventListener('click', async (event) => {
   const button = event.currentTarget;
   const raw = document.getElementById('preferred-source').value;
@@ -565,6 +697,7 @@ function renderStatus(data) {
   document.getElementById('stat-traffic').textContent = formatBytes(summary.total_traffic);
   document.getElementById('stat-eta').textContent = formatDuration(summary.eta_seconds);
   document.getElementById('stat-chats').textContent = summary.enabled_count ?? chats.filter((chat) => chat.enabled).length;
+  renderCheckSchedule(data);
   document.getElementById('stat-completed').textContent = summary.completed_count ?? 0;
   document.getElementById('stat-duplicates').textContent = summary.duplicate_count ?? 0;
   document.getElementById('stat-overall').textContent = `${percent.toFixed(0)}%`;

@@ -1,4 +1,4 @@
 """Application metadata shown in the web interface."""
 
 APP_NAME = "Telegram Media Downloader"
-APP_VERSION = "3.19.7"
+APP_VERSION = "3.20.0"

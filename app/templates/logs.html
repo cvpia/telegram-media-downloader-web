@@ -1,0 +1,218 @@
+{% extends "base.html" %}
+{% block title %}运行日志 · {{ app_name }}{% endblock %}
+{% block content %}
+<section class="content-heading log-page-heading">
+  <div>
+    <div class="eyebrow">SYSTEM OBSERVABILITY</div>
+    <h1>运行日志</h1>
+    <p class="muted">集中查看网页、Telegram 连接、频道扫描与下载队列的运行记录。日志同时写入 <code>data/app.log</code>，页面最多保留最近 20000 条。</p>
+  </div>
+  <div class="button-row">
+    <a class="button button-ghost" href="/dashboard">返回下载监控</a>
+    <button class="button button-primary" id="log-refresh" type="button">立即刷新</button>
+  </div>
+</section>
+
+<section class="log-stat-grid" aria-label="日志统计">
+  <article class="log-stat-card">
+    <span>全部记录</span>
+    <strong id="log-count-all">{{ log_counts.all }}</strong>
+    <small>最近运行记录</small>
+  </article>
+  <article class="log-stat-card is-info">
+    <span>信息</span>
+    <strong id="log-count-info">{{ log_counts.info }}</strong>
+    <small>正常启动与任务状态</small>
+  </article>
+  <article class="log-stat-card is-warning">
+    <span>警告</span>
+    <strong id="log-count-warning">{{ log_counts.warning }}</strong>
+    <small>失败重试与网络异常</small>
+  </article>
+  <article class="log-stat-card is-error">
+    <span>错误</span>
+    <strong id="log-count-error">{{ log_counts.error }}</strong>
+    <small>需要优先排查</small>
+  </article>
+</section>
+
+<section class="panel log-console-panel">
+  <div class="log-toolbar">
+    <div class="log-level-filters" role="tablist" aria-label="日志级别">
+      <button class="log-level-filter active" type="button" role="tab" aria-selected="true" data-log-level="all">全部</button>
+      <button class="log-level-filter" type="button" role="tab" aria-selected="false" data-log-level="info">信息</button>
+      <button class="log-level-filter" type="button" role="tab" aria-selected="false" data-log-level="warning">警告</button>
+      <button class="log-level-filter" type="button" role="tab" aria-selected="false" data-log-level="error">错误</button>
+    </div>
+    <form class="log-search" id="log-search-form" role="search">
+      <label class="sr-only" for="log-search-input">搜索日志</label>
+      <input id="log-search-input" type="search" maxlength="200" placeholder="搜索频道、任务或错误信息">
+      <button class="button button-ghost button-small" type="submit">搜索</button>
+    </form>
+    <label class="log-auto-refresh">
+      <input id="log-auto-refresh" type="checkbox" checked>
+      <span>自动刷新</span>
+    </label>
+  </div>
+
+  <div class="log-console-head">
+    <span>事件流</span>
+    <span id="log-updated-at">等待加载</span>
+  </div>
+  <div class="log-list" id="log-list" aria-live="polite">
+    <p class="empty-state">正在读取运行日志…</p>
+  </div>
+
+  <div class="history-pagination log-pagination">
+    <span id="log-page-info">第 1 / 1 页</span>
+    <div class="history-pagination-actions">
+      <button class="button button-ghost button-small" id="log-prev" type="button">上一页</button>
+      <label class="history-page-jump">跳至 <input id="log-page-jump" type="number" min="1" value="1" inputmode="numeric"> 页</label>
+      <button class="button button-ghost button-small" id="log-page-go" type="button">跳转</button>
+      <button class="button button-ghost button-small" id="log-next" type="button">下一页</button>
+    </div>
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+let logLevel = 'all';
+let logPage = 1;
+let logPages = 1;
+let logQuery = '';
+let logLoading = false;
+let logRefreshTimer = null;
+
+const logTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+});
+
+function formatLogTime(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const parts = Object.fromEntries(logTimeFormatter.formatToParts(date)
+    .filter((part) => part.type !== 'literal')
+    .map((part) => [part.type, part.value]));
+  return `${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
+function logEntryHtml(item) {
+  const rawDetails = [item.message, item.details].filter(Boolean).join('\n\n');
+  const showDetails = item.message_label !== item.message || Boolean(item.details);
+  return `<article class="log-entry log-level-${TMD.escape(item.level)}">
+    <div class="log-entry-rail"><span class="log-level-badge">${TMD.escape(item.level_label)}</span></div>
+    <div class="log-entry-content">
+      <div class="log-entry-meta">
+        <time>${TMD.escape(formatLogTime(item.created_at))}</time>
+        <span class="log-module">${TMD.escape(item.module_label)}</span>
+        <code>${TMD.escape(item.logger)}</code>
+      </div>
+      <p>${TMD.escape(item.message_label)}</p>
+      ${showDetails ? `<details><summary>查看原始详情</summary><pre>${TMD.escape(rawDetails)}</pre></details>` : ''}
+    </div>
+  </article>`;
+}
+
+function applyLogCounts(counts = {}) {
+  document.getElementById('log-count-all').textContent = counts.all ?? 0;
+  document.getElementById('log-count-info').textContent = counts.info ?? 0;
+  document.getElementById('log-count-warning').textContent = counts.warning ?? 0;
+  document.getElementById('log-count-error').textContent = counts.error ?? 0;
+}
+
+function renderLogs(data, { silent = false } = {}) {
+  const list = document.getElementById('log-list');
+  const items = data.items || [];
+  if (items.length) list.innerHTML = items.map(logEntryHtml).join('');
+  else if (!silent) list.innerHTML = '<p class="empty-state">没有匹配的运行日志</p>';
+  applyLogCounts(data.counts);
+  logPage = Number(data.page) || 1;
+  logPages = Number(data.pages) || 1;
+  document.getElementById('log-page-info').textContent = `第 ${logPage} / ${logPages} 页`;
+  document.getElementById('log-prev').disabled = logPage <= 1;
+  document.getElementById('log-next').disabled = logPage >= logPages;
+  const jump = document.getElementById('log-page-jump');
+  jump.max = String(logPages);
+  jump.value = String(logPage);
+  document.getElementById('log-updated-at').textContent = `更新于 ${formatLogTime(new Date())}`;
+}
+
+async function loadLogs({ silent = false } = {}) {
+  if (logLoading) return;
+  logLoading = true;
+  if (!silent) document.getElementById('log-list').innerHTML = '<p class="empty-state">正在读取运行日志…</p>';
+  try {
+    const params = new URLSearchParams({
+      page: String(logPage),
+      page_size: '50',
+      level: logLevel,
+      q: logQuery
+    });
+    renderLogs(await TMD.api(`/api/logs?${params.toString()}`), { silent });
+  } catch (error) {
+    if (!silent) document.getElementById('log-list').innerHTML = `<p class="empty-state log-load-error">日志加载失败：${TMD.escape(error.message)}</p>`;
+  } finally {
+    logLoading = false;
+  }
+}
+
+function scheduleLogRefresh() {
+  clearTimeout(logRefreshTimer);
+  if (!document.getElementById('log-auto-refresh').checked || logPage !== 1) return;
+  logRefreshTimer = setTimeout(async () => {
+    if (!document.hidden) await loadLogs({ silent: true });
+    scheduleLogRefresh();
+  }, 5000);
+}
+
+document.querySelectorAll('[data-log-level]').forEach((button) => {
+  button.addEventListener('click', () => {
+    logLevel = button.dataset.logLevel;
+    logPage = 1;
+    document.querySelectorAll('[data-log-level]').forEach((item) => {
+      const selected = item.dataset.logLevel === logLevel;
+      item.classList.toggle('active', selected);
+      item.setAttribute('aria-selected', String(selected));
+    });
+    loadLogs().then(scheduleLogRefresh);
+  });
+});
+
+document.getElementById('log-search-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  logQuery = document.getElementById('log-search-input').value.trim();
+  logPage = 1;
+  loadLogs().then(scheduleLogRefresh);
+});
+document.getElementById('log-refresh').addEventListener('click', () => loadLogs());
+document.getElementById('log-auto-refresh').addEventListener('change', scheduleLogRefresh);
+document.getElementById('log-prev').addEventListener('click', () => {
+  if (logPage > 1) {
+    logPage -= 1;
+    loadLogs().then(scheduleLogRefresh);
+  }
+});
+document.getElementById('log-next').addEventListener('click', () => {
+  if (logPage < logPages) {
+    logPage += 1;
+    loadLogs().then(scheduleLogRefresh);
+  }
+});
+document.getElementById('log-page-go').addEventListener('click', () => {
+  const target = Number(document.getElementById('log-page-jump').value);
+  logPage = Math.max(1, Math.min(Math.trunc(target) || 1, logPages));
+  loadLogs().then(scheduleLogRefresh);
+});
+document.getElementById('log-page-jump').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') document.getElementById('log-page-go').click();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) loadLogs({ silent: true }).then(scheduleLogRefresh);
+});
+
+loadLogs().then(scheduleLogRefresh);
+</script>
+{% endblock %}

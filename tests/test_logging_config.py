@@ -4,7 +4,13 @@ import logging
 
 import pytest
 
-from app.logging_config import PyrogramReconnectLogFilter, configure_logging
+from app.database import Database
+from app.logging_config import (
+    PyrogramReconnectLogFilter,
+    configure_logging,
+    localize_log_message,
+    present_log_record,
+)
 
 
 def _record(logger_name: str, message: str, level: int = logging.INFO) -> logging.LogRecord:
@@ -92,3 +98,28 @@ def test_configure_logging_applies_filter_to_pyrogram_loggers(caplog) -> None:
     assert [record.message for record in caplog.records] == [
         "Server sent transport error: 429 (transport flood)"
     ]
+
+
+def test_database_log_handler_persists_and_presents_chinese_logs(tmp_path):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    configure_logging(tmp_path / "app.log", database)
+    try:
+        logging.getLogger("app.downloader").warning(
+            "Channel scan failed; retrying next cycle"
+        )
+        records = database.recent_app_logs(limit=5)
+        assert records
+        presented = present_log_record(records[0])
+        assert presented["level"] == "warning"
+        assert presented["level_label"] == "警告"
+        assert presented["module_label"] == "下载引擎"
+        assert presented["message_label"] == "频道扫描失败，将在下一轮频道检查中重试"
+        assert (tmp_path / "app.log").read_text(encoding="utf-8").strip()
+    finally:
+        configure_logging()
+
+
+def test_localize_log_message_keeps_unknown_technical_details():
+    assert localize_log_message("Downloader stopped with an error") == "下载服务异常停止"
+    assert localize_log_message("custom diagnostic detail") == "custom diagnostic detail"

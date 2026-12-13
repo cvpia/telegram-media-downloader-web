@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -339,6 +340,72 @@ def test_download_status_uses_compact_live_payload(client: TestClient):
     assert "total_traffic" in payload["summary"]
 
 
+def test_channel_check_schedule_api_persists_and_clears(client: TestClient):
+    token = initialize_admin(client)
+    headers = {"X-CSRF-Token": token}
+    scheduled_at = datetime.now(UTC) + timedelta(minutes=30)
+
+    response = client.put(
+        "/api/downloads/check-schedule",
+        json={
+            "scheduled_at": scheduled_at.isoformat(),
+            "interval_seconds": 120,
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["auto_scan_interval"] == 120
+    assert payload["next_check_scheduled_at"] is not None
+    assert client.get("/api/settings").json()["channel_check_interval_seconds"] == 120
+    assert (
+        client.app.state.services.settings.next_channel_check_at() is not None
+    )
+
+    cleared = client.put(
+        "/api/downloads/check-schedule",
+        json={"scheduled_at": None},
+        headers=headers,
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["next_check_scheduled_at"] is None
+    assert client.app.state.services.settings.next_channel_check_at() is None
+
+
+def test_logs_page_and_api_render_chinese_categories(client: TestClient):
+    initialize_admin(client)
+    database = client.app.state.services.database
+    database.append_app_log(
+        level="WARNING",
+        logger="app.downloader",
+        message="Channel scan failed; retrying next cycle",
+    )
+    database.append_app_log(
+        level="ERROR",
+        logger="app.telegram_manager",
+        message="连接失败",
+        details="timeout",
+    )
+
+    page = client.get("/logs")
+    assert page.status_code == 200, page.text
+    assert "运行日志" in page.text
+    assert "自动刷新" in page.text
+    assert "频道扫描与下载队列" in page.text
+
+    payload = client.get("/api/logs?level=warning&q=Channel").json()
+    assert payload["total"] == 1
+    assert payload["counts"]["warning"] >= 1
+    item = payload["items"][0]
+    assert item["level_label"] == "警告"
+    assert item["module_label"] == "下载引擎"
+    assert item["message_label"] == "频道扫描失败，将在下一轮频道检查中重试"
+
+    invalid = client.get("/api/logs?level=trace")
+    assert invalid.status_code == 422
+
+
 def test_retry_failed_download_action(client: TestClient, monkeypatch):
     token = initialize_admin(client)
     downloader = client.app.state.services.downloader
@@ -443,6 +510,9 @@ def test_preferred_source_queue_delete_and_single_retry_api(
     assert "data-remove-download" in dashboard.text
     assert "data-dismiss-error" in dashboard.text
     assert "data-retry-download" in dashboard.text
+    assert 'id="next-check-at"' in dashboard.text
+    assert 'id="save-check-schedule"' in dashboard.text
+    assert "频道检查计划" in dashboard.text
 
 
 def test_authenticated_incomplete_setup_can_open_monitor(client: TestClient):
