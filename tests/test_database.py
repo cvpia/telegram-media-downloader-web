@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.database import Database
@@ -327,3 +328,64 @@ def test_database_backup_preserves_settings_and_channels(tmp_path: Path):
     backup = Database(backup_path)
     assert backup.get_setting("admin_password_hash") == "hash"
     assert [chat["chat_ref"] for chat in backup.list_chats()] == ["@persisted"]
+
+
+def test_resumable_downloads_skips_stale_zero_byte_records(tmp_path: Path):
+    path = tmp_path / "app.db"
+    database = Database(path)
+    database.initialize()
+    chat = database.upsert_chat("@resume", "Resume")
+    recent_zero = database.create_download(
+        chat["id"], "Resume", 1, "/downloads/recent.mp4", "video", 20
+    )
+    stale_zero = database.create_download(
+        chat["id"], "Resume", 2, "/downloads/stale.mp4", "video", 20
+    )
+    partial = database.create_download(
+        chat["id"], "Resume", 3, "/downloads/partial.mp4", "video", 20
+    )
+    database.update_download(recent_zero, status="retry_wait")
+    database.update_download(stale_zero, status="retry_wait")
+    database.update_download(partial, status="retry_wait", downloaded_size=5)
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "UPDATE downloads SET started_at = ? WHERE id = ?",
+            ((datetime.now(UTC) - timedelta(days=2)).isoformat(), stale_zero),
+        )
+
+    records = database.resumable_downloads(
+        chat["id"], zero_byte_max_age_seconds=3600
+    )
+
+    assert [record["id"] for record in records] == [partial, recent_zero]
+
+
+def test_automatic_requeue_skips_zero_byte_and_exhausted_failures(tmp_path: Path):
+    database = Database(tmp_path / "app.db")
+    database.initialize()
+    chat = database.upsert_chat("@retry", "Retry")
+    zero_byte = database.create_download(
+        chat["id"], "Retry", 1, "/downloads/zero.mp4", "video", 20
+    )
+    exhausted_partial = database.create_download(
+        chat["id"], "Retry", 2, "/downloads/partial.mp4", "video", 20
+    )
+    retryable_partial = database.create_download(
+        chat["id"], "Retry", 3, "/downloads/pending.mp4", "video", 20
+    )
+    database.update_download(zero_byte, status="failed", attempt_count=4)
+    database.update_download(
+        exhausted_partial, status="failed", downloaded_size=5, attempt_count=4
+    )
+    database.update_download(
+        retryable_partial, status="failed", downloaded_size=6, attempt_count=1
+    )
+
+    requeued = database.requeue_failed_downloads(
+        10, require_progress=True, max_attempts=4
+    )
+
+    assert requeued == 1
+    assert database.get_download(zero_byte)["status"] == "failed"
+    assert database.get_download(exhausted_partial)["status"] == "failed"
+    assert database.get_download(retryable_partial)["status"] == "retry_wait"

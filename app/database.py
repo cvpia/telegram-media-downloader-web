@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -673,15 +673,36 @@ class Database:
             )
         return cursor.rowcount > 0
 
-    def resumable_downloads(self, chat_id: int) -> list[dict[str, Any]]:
+    def resumable_downloads(
+        self,
+        chat_id: int,
+        *,
+        zero_byte_max_age_seconds: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return resumable records without revisiting stale zero-byte failures."""
+
+        clauses = [
+            "chat_id = ?",
+            "status IN ('downloading', 'retry_wait')",
+        ]
+        values: list[Any] = [chat_id]
+        if zero_byte_max_age_seconds is not None:
+            cutoff = datetime.now(UTC) - timedelta(
+                seconds=max(0, int(zero_byte_max_age_seconds))
+            )
+            clauses.append(
+                "(downloaded_size > 0 OR julianday(started_at) >= julianday(?))"
+            )
+            values.append(cutoff.isoformat())
         with self._lock, self._connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT * FROM downloads
-                WHERE chat_id = ? AND status IN ('downloading', 'retry_wait')
-                ORDER BY message_id ASC
+                WHERE {' AND '.join(clauses)}
+                ORDER BY CASE WHEN downloaded_size > 0 THEN 0 ELSE 1 END,
+                         message_id ASC
                 """,
-                (chat_id,),
+                values,
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -754,12 +775,27 @@ class Database:
             ).fetchone()
         return int(row["total"] or 0)
 
-    def requeue_failed_downloads(self, limit: int = 100) -> int:
-        """Requeue a bounded number of terminal failures for a manual retry."""
+    def requeue_failed_downloads(
+        self,
+        limit: int = 100,
+        *,
+        require_progress: bool = False,
+        max_attempts: int | None = None,
+    ) -> int:
+        """Requeue terminal failures, optionally excluding exhausted zero-byte media."""
+
         limit = max(1, min(int(limit), 500))
+        clauses = ["status = 'failed'"]
+        values: list[Any] = []
+        if require_progress:
+            clauses.append("downloaded_size > 0")
+        if max_attempts is not None:
+            clauses.append("COALESCE(attempt_count, 0) < ?")
+            values.append(max(1, int(max_attempts)))
+        values.append(limit)
         with self._lock, self._connect() as connection:
             cursor = connection.execute(
-                """
+                f"""
                 UPDATE downloads
                 SET status = 'retry_wait',
                     error = NULL,
@@ -769,12 +805,12 @@ class Database:
                     finished_at = NULL
                 WHERE id IN (
                     SELECT id FROM downloads
-                    WHERE status = 'failed'
+                    WHERE {' AND '.join(clauses)}
                     ORDER BY finished_at DESC, id DESC
                     LIMIT ?
                 )
                 """,
-                (limit,),
+                values,
             )
             return max(0, cursor.rowcount)
 

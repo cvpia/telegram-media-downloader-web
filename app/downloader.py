@@ -43,6 +43,8 @@ EXTENSION_OVERRIDES = {
 INVALID_PATH_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 TELEGRAM_TRANSFER_STALL_TIMEOUT = 45.0
+DOWNLOAD_NO_PROGRESS_TIMEOUT_SECONDS = 90.0
+DOWNLOAD_ZERO_BYTE_RESUME_GRACE_SECONDS = 6 * 60 * 60
 DOWNLOAD_BATCH_SIZE = 24
 DOWNLOAD_MAX_ATTEMPTS = 4
 DOWNLOAD_RETRY_DELAYS = (2.0, 8.0, 25.0)
@@ -62,6 +64,10 @@ MIN_FILENAME_BYTES = 24
 
 class PermanentDownloadError(RuntimeError):
     """A failure that retrying the same Telegram message cannot resolve."""
+
+
+class TelegramDataUnavailableError(RuntimeError):
+    """Telegram opened the transfer but returned no media data."""
 
 
 def detect_media(message: Any) -> tuple[str, Any] | None:
@@ -1086,7 +1092,15 @@ class DownloaderService:
         value = getter() if callable(getter) else 1
         return max(1, min(int(value), 10))
 
-    def _record_terminal_failure(self, error: str) -> None:
+    def _record_terminal_failure(
+        self, error: str, *, count_toward_circuit: bool = True
+    ) -> None:
+        if not count_toward_circuit:
+            logger.warning(
+                "Media-specific no-progress failure did not trip the circuit breaker: %s",
+                error,
+            )
+            return
         self._consecutive_terminal_failures += 1
         if (
             self._consecutive_terminal_failures
@@ -1146,7 +1160,18 @@ class DownloaderService:
                 requeue = getattr(self.database, "requeue_failed_downloads", None)
                 if not auto_retry_performed and callable(requeue):
                     auto_retry_performed = True
-                    requeued = int(requeue(AUTO_RETRY_FAILED_LIMIT) or 0)
+                    try:
+                        requeued = int(
+                            requeue(
+                                AUTO_RETRY_FAILED_LIMIT,
+                                require_progress=True,
+                                max_attempts=DOWNLOAD_MAX_ATTEMPTS,
+                            )
+                            or 0
+                        )
+                    except TypeError:
+                        # Compatibility for lightweight database doubles.
+                        requeued = int(requeue(AUTO_RETRY_FAILED_LIMIT) or 0)
                     if requeued:
                         self.current_chat = "失败资源重试"
                         await self._download_chats(chats, retry=True)
@@ -1394,9 +1419,20 @@ class DownloaderService:
         chat_title: str,
         priority: bool = False,
     ) -> bool:
-        records = self.database.resumable_downloads(chat["id"])
+        resumable = getattr(self.database, "resumable_downloads", None)
+        if not callable(resumable):
+            return True
+        try:
+            records = resumable(
+                chat["id"],
+                zero_byte_max_age_seconds=DOWNLOAD_ZERO_BYTE_RESUME_GRACE_SECONDS,
+            )
+        except TypeError:
+            # Compatibility for lightweight database doubles.
+            records = resumable(chat["id"])
         if not records:
             return True
+        all_succeeded = True
         root = self.settings.download_dir().resolve()
         for offset in range(0, len(records), DOWNLOAD_BATCH_SIZE):
             await self._wait_if_paused()
@@ -1438,11 +1474,8 @@ class DownloaderService:
                         next_retry_at=None,
                     )
                     self.last_error = f"{chat_title}: 恢复下载失败：{exc}"
-                    for task in tasks:
-                        task.cancel()
-                    if tasks:
-                        await asyncio.gather(*tasks, return_exceptions=True)
-                    return False
+                    all_succeeded = False
+                    continue
                 if message is None:
                     self.database.update_download(
                         record_id,
@@ -1483,8 +1516,8 @@ class DownloaderService:
                     )
                 )
             if tasks and not await self._run_download_tasks(tasks):
-                return False
-        return True
+                all_succeeded = False
+        return all_succeeded
 
     async def _process_history_batch(
         self,
@@ -1578,7 +1611,10 @@ class DownloaderService:
             chat_title=str(title),
             priority=priority,
         ):
-            return
+            self.last_error = (
+                self.last_error
+                or f"频道“{title}”未完成记录仍有失败，已继续扫描新消息"
+            )
 
         date_from = parse_date_bound(chat.get("date_from"))
         date_to = parse_date_bound(chat.get("date_to"), end_of_day=True)
@@ -1664,20 +1700,20 @@ class DownloaderService:
         download_priority: bool = False,
     ) -> bool:
         async with self._claim_unique_transfer(media_unique_id(media)):
-            async with self._download_slot(priority=download_priority):
-                return await self._perform_download_message(
-                    message=message,
-                    media=media,
-                    media_type=media_type,
-                    file_name=file_name,
-                    chat_id=chat_id,
-                    chat_title=chat_title,
-                    destination_override=destination_override,
-                    client_override=client_override,
-                    chat_ref=chat_ref,
-                    previous_attempts=previous_attempts,
-                    respect_control=respect_control,
-                )
+            return await self._perform_download_message(
+                message=message,
+                media=media,
+                media_type=media_type,
+                file_name=file_name,
+                chat_id=chat_id,
+                chat_title=chat_title,
+                destination_override=destination_override,
+                client_override=client_override,
+                chat_ref=chat_ref,
+                previous_attempts=previous_attempts,
+                respect_control=respect_control,
+                download_priority=download_priority,
+            )
 
     async def _read_telegram_chunk(
         self,
@@ -1703,7 +1739,7 @@ class DownloaderService:
                 read_one(), timeout=TELEGRAM_TRANSFER_STALL_TIMEOUT
             )
         except TimeoutError as exc:
-            raise RuntimeError(
+            raise TelegramDataUnavailableError(
                 "Telegram 连续 "
                 f"{TELEGRAM_TRANSFER_STALL_TIMEOUT:g} 秒未返回媒体数据，"
                 "已停止本次下载；临时文件已保留，可稍后继续"
@@ -1884,6 +1920,7 @@ class DownloaderService:
         chat_ref: int | str | None = None,
         previous_attempts: int = 0,
         respect_control: bool = False,
+        download_priority: bool = False,
     ) -> bool:
         is_excluded = getattr(self.database, "is_download_excluded", None)
         if callable(is_excluded) and is_excluded(chat_id, message.id):
@@ -2047,6 +2084,7 @@ class DownloaderService:
         downloaded = start_size
         last_update = 0.0
         last_persist = time.monotonic() - DOWNLOAD_PROGRESS_PERSIST_SECONDS
+        last_progress_at = time.monotonic()
 
         def update_progress(force: bool = False) -> None:
             nonlocal last_update, last_persist
@@ -2072,194 +2110,197 @@ class DownloaderService:
             while attempt < max_attempts:
                 attempt += 1
                 try:
-                    if client is None:
-                        client = await self.telegram.get_client()
+                    async with self._download_slot(priority=download_priority):
+                        if client is None:
+                            client = await self.telegram.get_client()
 
-                    # File references and peer metadata can expire. Reload the
-                    # message immediately before each retry so Telegram issues
-                    # a fresh file reference instead of repeating a stale one.
-                    if attempt > 1 and chat_ref is not None:
-                        refreshed = await client.get_messages(
-                            chat_ref, message_ids=message.id
-                        )
-                        if isinstance(refreshed, list):
-                            refreshed = refreshed[0] if refreshed else None
-                        if refreshed is None:
-                            raise PermanentDownloadError(
-                                "原 Telegram 消息不存在，无法继续下载"
+                        # File references and peer metadata can expire. Reload the
+                        # message immediately before each retry so Telegram issues
+                        # a fresh file reference instead of repeating a stale one.
+                        if attempt > 1 and chat_ref is not None:
+                            refreshed = await client.get_messages(
+                                chat_ref, message_ids=message.id
                             )
-                        detected = detect_media(refreshed)
-                        if detected is None:
-                            raise PermanentDownloadError(
-                                "原 Telegram 消息已不包含可下载媒体"
-                            )
-                        message = refreshed
-                        media_type, media = detected
-                        file_name = getattr(media, "file_name", None)
-                        total_size = int(getattr(media, "file_size", 0) or 0)
-                        media_unique = media_unique_id(media)
-
-                    start_size = resumable_download_offset(partial, total_size)
-                    downloaded = start_size
-                    now = time.monotonic()
-                    active.update(
-                        {
-                            "downloaded": downloaded,
-                            "total": total_size,
-                            "status": "downloading",
-                            "attempt": attempt,
-                            "max_attempts": max_attempts,
-                            "retry_at": None,
-                            "retry_seconds": None,
-                            "error": None,
-                            "speed": 0.0,
-                            "last_sample_at": now,
-                            "last_sample_bytes": downloaded,
-                        }
-                    )
-                    self.database.update_download(
-                        record_id,
-                        status="downloading",
-                        downloaded_size=downloaded,
-                        attempt_count=attempt,
-                        error=None,
-                        error_code=None,
-                        next_retry_at=None,
-                        media_unique_id=media_unique or None,
-                    )
-
-                    file_id = getattr(media, "file_id", None)
-                    if not file_id:
-                        raise RuntimeError("媒体文件标识缺失，无法下载")
-                    decoded_file_id = FileId.decode(str(file_id))
-                    chunk_index = start_size // DOWNLOAD_CHUNK_SIZE
-                    chunk_total = (
-                        (total_size + DOWNLOAD_CHUNK_SIZE - 1)
-                        // DOWNLOAD_CHUNK_SIZE
-                        if total_size > 0
-                        else None
-                    )
-                    pending_chunks: dict[int, asyncio.Task[bytes]] = {}
-
-                    async def read_chunk(index: int) -> bytes:
-                        async with self._transfer_gate.slot():
-                            return await self._read_telegram_chunk(
-                                client,
-                                decoded_file_id,
-                                total_size,
-                                index,
-                            )
-
-                    def schedule_chunks(next_index: int) -> int:
-                        window = max(1, self._configured_concurrency_limit())
-                        while (
-                            (chunk_total is None or next_index < chunk_total)
-                            and len(pending_chunks) < window
-                        ):
-                            pending_chunks[next_index] = asyncio.create_task(
-                                read_chunk(next_index),
-                                name=(
-                                    f"get-file-{chat_id}-{message.id}-{next_index}"
-                                ),
-                            )
-                            next_index += 1
-                        return next_index
-
-                    next_chunk_index = chunk_index
-                    try:
-                        with partial.open("ab") as file:
-                            while (
-                                chunk_total is None
-                                or chunk_index < chunk_total
-                            ):
-                                next_chunk_index = schedule_chunks(
-                                    next_chunk_index
+                            if isinstance(refreshed, list):
+                                refreshed = refreshed[0] if refreshed else None
+                            if refreshed is None:
+                                raise PermanentDownloadError(
+                                    "原 Telegram 消息不存在，无法继续下载"
                                 )
-                                chunk = await pending_chunks.pop(chunk_index)
-                                if not chunk:
-                                    raise RuntimeError(
-                                        "Telegram 未返回数据块，可能被限流或网络中断"
-                                    )
-                                if len(chunk) > DOWNLOAD_CHUNK_SIZE:
-                                    raise RuntimeError(
-                                        "Telegram 返回的数据块超过预期大小"
-                                    )
-                                file.write(chunk)
-                                file.flush()
-                                downloaded += len(chunk)
-                                chunk_index += 1
-                                next_chunk_index = max(
-                                    next_chunk_index, chunk_index
+                            detected = detect_media(refreshed)
+                            if detected is None:
+                                raise PermanentDownloadError(
+                                    "原 Telegram 消息已不包含可下载媒体"
                                 )
-                                if total_size > 0 and downloaded > total_size:
-                                    raise RuntimeError(
-                                        "Telegram 返回的数据超过预期文件大小"
-                                    )
-                                update_progress()
-                                if len(chunk) < DOWNLOAD_CHUNK_SIZE:
-                                    break
-                    finally:
-                        for task in pending_chunks.values():
-                            if not task.done():
-                                task.cancel()
-                        if pending_chunks:
-                            await asyncio.gather(
-                                *pending_chunks.values(),
-                                return_exceptions=True,
-                            )
+                            message = refreshed
+                            media_type, media = detected
+                            file_name = getattr(media, "file_name", None)
+                            total_size = int(getattr(media, "file_size", 0) or 0)
+                            media_unique = media_unique_id(media)
 
-                    update_progress(force=True)
-                    completed_size = file_size(partial)
-                    if total_size > 0 and completed_size != total_size:
-                        raise RuntimeError(
-                            f"下载不完整：已接收 {completed_size} / {total_size} 字节"
+                        start_size = resumable_download_offset(partial, total_size)
+                        downloaded = start_size
+                        now = time.monotonic()
+                        active.update(
+                            {
+                                "downloaded": downloaded,
+                                "total": total_size,
+                                "status": "downloading",
+                                "attempt": attempt,
+                                "max_attempts": max_attempts,
+                                "retry_at": None,
+                                "retry_seconds": None,
+                                "error": None,
+                                "speed": 0.0,
+                                "last_sample_at": now,
+                                "last_sample_bytes": downloaded,
+                            }
                         )
-                    if completed_size <= 0:
-                        raise RuntimeError("Telegram 未返回下载文件")
-                    content_hash = await asyncio.to_thread(file_sha256, partial)
-                    async with self._duplicate_lock:
-                        duplicate = await self._find_duplicate(
-                            media_unique=media_unique,
-                            total_size=completed_size,
-                            content_hash=content_hash,
-                            exclude_id=record_id,
-                        )
-                        if duplicate is not None:
-                            self._mark_duplicate(
-                                record_id=record_id,
-                                destination=destination,
-                                duplicate=duplicate,
-                                media_unique=media_unique,
-                                content_hash=content_hash,
-                                downloaded_size=completed_size,
-                            )
-                            try:
-                                partial.unlink(missing_ok=True)
-                            except OSError:
-                                pass
-                            return True
-                        partial.replace(destination)
                         self.database.update_download(
                             record_id,
-                            status="completed",
-                            downloaded_size=completed_size,
-                            file_name=str(destination),
+                            status="downloading",
+                            downloaded_size=downloaded,
                             attempt_count=attempt,
                             error=None,
                             error_code=None,
                             next_retry_at=None,
                             media_unique_id=media_unique or None,
-                            content_hash=content_hash,
                         )
-                    self._record_terminal_success()
-                    await self._finalize_successful_download(
-                        chat_ref=chat_ref,
-                        message=message,
-                        client=client,
-                        media_path=destination,
-                        media_type=media_type,
-                    )
-                    return True
+
+                        file_id = getattr(media, "file_id", None)
+                        if not file_id:
+                            raise RuntimeError("媒体文件标识缺失，无法下载")
+                        decoded_file_id = FileId.decode(str(file_id))
+                        chunk_index = start_size // DOWNLOAD_CHUNK_SIZE
+                        chunk_total = (
+                            (total_size + DOWNLOAD_CHUNK_SIZE - 1)
+                            // DOWNLOAD_CHUNK_SIZE
+                            if total_size > 0
+                            else None
+                        )
+                        pending_chunks: dict[int, asyncio.Task[bytes]] = {}
+
+                        async def read_chunk(index: int) -> bytes:
+                            async with self._transfer_gate.slot():
+                                return await self._read_telegram_chunk(
+                                    client,
+                                    decoded_file_id,
+                                    total_size,
+                                    index,
+                                )
+
+                        def schedule_chunks(next_index: int) -> int:
+                            window = max(1, self._configured_concurrency_limit())
+                            while (
+                                (chunk_total is None or next_index < chunk_total)
+                                and len(pending_chunks) < window
+                            ):
+                                pending_chunks[next_index] = asyncio.create_task(
+                                    read_chunk(next_index),
+                                    name=(
+                                        f"get-file-{chat_id}-{message.id}-{next_index}"
+                                    ),
+                                )
+                                next_index += 1
+                            return next_index
+
+                        next_chunk_index = chunk_index
+                        try:
+                            with partial.open("ab") as file:
+                                while (
+                                    chunk_total is None
+                                    or chunk_index < chunk_total
+                                ):
+                                    next_chunk_index = schedule_chunks(
+                                        next_chunk_index
+                                    )
+                                    chunk = await pending_chunks.pop(chunk_index)
+                                    if not chunk:
+                                        raise TelegramDataUnavailableError(
+                                            "Telegram 未返回数据块，可能被限流或网络中断"
+                                        )
+                                    if len(chunk) > DOWNLOAD_CHUNK_SIZE:
+                                        raise RuntimeError(
+                                            "Telegram 返回的数据块超过预期大小"
+                                        )
+                                    file.write(chunk)
+                                    file.flush()
+                                    downloaded += len(chunk)
+                                    last_progress_at = time.monotonic()
+                                    chunk_index += 1
+                                    next_chunk_index = max(
+                                        next_chunk_index, chunk_index
+                                    )
+                                    if total_size > 0 and downloaded > total_size:
+                                        raise RuntimeError(
+                                            "Telegram 返回的数据超过预期文件大小"
+                                        )
+                                    update_progress()
+                                    if len(chunk) < DOWNLOAD_CHUNK_SIZE:
+                                        break
+                        finally:
+                            for task in pending_chunks.values():
+                                if not task.done():
+                                    task.cancel()
+                            if pending_chunks:
+                                await asyncio.gather(
+                                    *pending_chunks.values(),
+                                    return_exceptions=True,
+                                )
+
+                        update_progress(force=True)
+                        completed_size = file_size(partial)
+                        if total_size > 0 and completed_size != total_size:
+                            raise RuntimeError(
+                                f"下载不完整：已接收 {completed_size} / {total_size} 字节"
+                            )
+                        if completed_size <= 0:
+                            raise RuntimeError("Telegram 未返回下载文件")
+                        content_hash = await asyncio.to_thread(file_sha256, partial)
+                        async with self._duplicate_lock:
+                            duplicate = await self._find_duplicate(
+                                media_unique=media_unique,
+                                total_size=completed_size,
+                                content_hash=content_hash,
+                                exclude_id=record_id,
+                            )
+                            if duplicate is not None:
+                                self._mark_duplicate(
+                                    record_id=record_id,
+                                    destination=destination,
+                                    duplicate=duplicate,
+                                    media_unique=media_unique,
+                                    content_hash=content_hash,
+                                    downloaded_size=completed_size,
+                                )
+                                try:
+                                    partial.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                return True
+                            partial.replace(destination)
+                            self.database.update_download(
+                                record_id,
+                                status="completed",
+                                downloaded_size=completed_size,
+                                file_name=str(destination),
+                                attempt_count=attempt,
+                                error=None,
+                                error_code=None,
+                                next_retry_at=None,
+                                media_unique_id=media_unique or None,
+                                content_hash=content_hash,
+                            )
+                        self._record_terminal_success()
+                        await self._finalize_successful_download(
+                            chat_ref=chat_ref,
+                            message=message,
+                            client=client,
+                            media_path=destination,
+                            media_type=media_type,
+                        )
+                        return True
+
                 except asyncio.CancelledError:
                     self.database.update_download(
                         record_id,
@@ -2276,7 +2317,16 @@ class DownloaderService:
                     update_progress(force=True)
                     error_text = str(exc) or exc.__class__.__name__
                     self.last_error = f"{chat_title}: {message.id}: {error_text}"
-                    retryable = not isinstance(exc, PermanentDownloadError)
+                    no_progress_for = max(
+                        0.0, time.monotonic() - last_progress_at
+                    )
+                    no_progress_exhausted = (
+                        no_progress_for >= DOWNLOAD_NO_PROGRESS_TIMEOUT_SECONDS
+                    )
+                    retryable = (
+                        not isinstance(exc, PermanentDownloadError)
+                        and not no_progress_exhausted
+                    )
                     if retryable and attempt < max_attempts:
                         delay_index = min(
                             attempt - 1, len(DOWNLOAD_RETRY_DELAYS) - 1
@@ -2319,9 +2369,16 @@ class DownloaderService:
                         await self._sleep_with_control(delay, respect_control)
                         continue
 
-                    final_error = (
-                        f"{error_text}（已尝试 {attempt} 次，临时文件已保留）"
-                    )
+                    if no_progress_exhausted:
+                        final_error = (
+                            f"{error_text}（已尝试 {attempt} 次，"
+                            f"连续 {no_progress_for:.0f} 秒无进度，已停止自动重试；"
+                            "临时文件已保留）"
+                        )
+                    else:
+                        final_error = (
+                            f"{error_text}（已尝试 {attempt} 次，临时文件已保留）"
+                        )
                     self.database.update_download(
                         record_id,
                         status="failed",
@@ -2332,7 +2389,14 @@ class DownloaderService:
                         next_retry_at=None,
                     )
                     self.last_error = f"{chat_title}: {message.id}: {final_error}"
-                    self._record_terminal_failure(self.last_error)
+                    resource_unavailable = (
+                        isinstance(exc, TelegramDataUnavailableError)
+                        and downloaded <= 0
+                    )
+                    self._record_terminal_failure(
+                        self.last_error,
+                        count_toward_circuit=not resource_unavailable,
+                    )
                     return False
             return False
         finally:

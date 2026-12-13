@@ -14,6 +14,7 @@ from app.downloader import (
     CIRCUIT_BREAKER_FAILURE_THRESHOLD,
     DOWNLOAD_CHUNK_SIZE,
     DownloaderService,
+    TelegramDataUnavailableError,
     build_destination,
     build_group_destination,
     detect_media,
@@ -305,14 +306,17 @@ async def test_download_slot_applies_changed_concurrency_limit(tmp_path: Path, m
 
     async def fake_download(**kwargs):
         nonlocal active, max_active
-        active += 1
-        max_active = max(max_active, active)
-        started.append(kwargs["message"].id)
-        first_started.set()
-        if len(started) >= 2:
-            second_started.set()
-        await release.wait()
-        active -= 1
+        async with service._download_slot(
+            priority=kwargs.get("download_priority", False)
+        ):
+            active += 1
+            max_active = max(max_active, active)
+            started.append(kwargs["message"].id)
+            first_started.set()
+            if len(started) >= 2:
+                second_started.set()
+            await release.wait()
+            active -= 1
         return True
 
     settings = SimpleNamespace(max_concurrent_downloads=lambda: current_limit["value"])
@@ -353,10 +357,13 @@ async def test_download_slot_allows_ten_concurrent_downloads(monkeypatch):
 
     async def fake_download(**kwargs):
         nonlocal active, max_active
-        active += 1
-        max_active = max(max_active, active)
-        await asyncio.sleep(0.02)
-        active -= 1
+        async with service._download_slot(
+            priority=kwargs.get("download_priority", False)
+        ):
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.02)
+            active -= 1
         return True
 
     settings = SimpleNamespace(max_concurrent_downloads=lambda: 10)
@@ -1780,8 +1787,8 @@ async def test_run_retries_failures_once_then_scans_channels_again(monkeypatch):
     chat = {"id": 1, "title": "Demo", "enabled": 1}
     requeue_limits = []
 
-    def requeue_failed(limit):
-        requeue_limits.append(limit)
+    def requeue_failed(limit, **kwargs):
+        requeue_limits.append((limit, kwargs))
         return 2
 
     database = SimpleNamespace(
@@ -1809,7 +1816,9 @@ async def test_run_retries_failures_once_then_scans_channels_again(monkeypatch):
     await service._run()
 
     assert len(calls) == 3
-    assert requeue_limits == [AUTO_RETRY_FAILED_LIMIT]
+    assert requeue_limits[0][0] == AUTO_RETRY_FAILED_LIMIT
+    assert requeue_limits[0][1]["require_progress"] is True
+    assert requeue_limits[0][1]["max_attempts"] >= 1
     assert calls[1]["current_chat"] == "失败资源重试"
     assert calls[2]["current_chat"] is None
     assert service.state == "stopped"
@@ -2322,3 +2331,248 @@ async def test_remove_download_cancels_active_task():
     assert removed is not None
     assert removed["id"] == 9
     assert task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_resume_continues_after_failed_record_batch(tmp_path: Path, monkeypatch):
+    records = [
+        {"id": 1, "message_id": 11, "file_name": str(tmp_path / "one.mp4"), "attempt_count": 0},
+        {"id": 2, "message_id": 12, "file_name": str(tmp_path / "two.mp4"), "attempt_count": 0},
+    ]
+    messages = {
+        11: SimpleNamespace(id=11),
+        12: SimpleNamespace(id=12),
+    }
+    media = SimpleNamespace(file_name="video.mp4", file_size=10, file_id="file")
+    calls = []
+
+    class FakeClient:
+        async def get_messages(self, chat_ref, message_ids):
+            return messages[message_ids]
+
+    database = SimpleNamespace(
+        resumable_downloads=lambda *args, **kwargs: records,
+        update_download=lambda *args, **kwargs: None,
+    )
+    service = DownloaderService(
+        database,
+        SimpleNamespace(download_dir=lambda: tmp_path),
+        SimpleNamespace(),
+    )
+    service.state = "running"
+    monkeypatch.setattr("app.downloader.DOWNLOAD_BATCH_SIZE", 1)
+    monkeypatch.setattr("app.downloader.detect_media", lambda value: ("video", media))
+
+    async def fake_download(**kwargs):
+        calls.append(kwargs["message"].id)
+        return kwargs["message"].id == 12
+
+    monkeypatch.setattr(service, "_download_message", fake_download)
+
+    resumed = await service._resume_incomplete_downloads(
+        client=FakeClient(),
+        chat={"id": 1},
+        chat_ref="@resume",
+        chat_title="Resume",
+    )
+
+    assert resumed is False
+    assert calls == [11, 12]
+
+
+@pytest.mark.asyncio
+async def test_download_chat_scans_new_messages_after_resume_failure(monkeypatch):
+    message = SimpleNamespace(
+        id=2,
+        date=None,
+        video=SimpleNamespace(file_name="new.mp4", file_size=10),
+    )
+
+    class FakeClient:
+        async def get_chat(self, chat_ref):
+            return SimpleNamespace(id=-1001, title="Channel")
+
+        async def get_chat_history(self, chat_id, **kwargs):
+            yield message
+
+    last_messages = []
+    database = SimpleNamespace(
+        update_chat_metadata=lambda *args, **kwargs: None,
+        set_last_message=lambda chat_id, message_id: last_messages.append(
+            (chat_id, message_id)
+        ),
+    )
+    service = DownloaderService(
+        database,
+        SimpleNamespace(media_types=lambda: ["video"], file_formats=lambda: {}),
+        SimpleNamespace(get_client=lambda: _async_value(FakeClient())),
+    )
+    service.state = "running"
+    processed = []
+
+    async def resume_failed(**kwargs):
+        return False
+
+    async def process_batch(**kwargs):
+        processed.extend(item.id for item in kwargs["batch"])
+        return True
+
+    monkeypatch.setattr(service, "_resume_incomplete_downloads", resume_failed)
+    monkeypatch.setattr(service, "_process_history_batch", process_batch)
+
+    await service._download_chat(
+        {
+            "id": 1,
+            "chat_ref": "-1001",
+            "title": "Channel",
+            "last_message_id": 1,
+            "date_from": None,
+            "date_to": None,
+            "download_filter": "",
+        }
+    )
+
+    assert processed == [2]
+    assert last_messages == [(1, 2)]
+
+
+@pytest.mark.asyncio
+async def test_retry_backoff_releases_download_slot(tmp_path: Path, monkeypatch):
+    payload = b"retry-ok"
+    destination = tmp_path / "retry.mp4"
+    updates = []
+    first_attempt = asyncio.Event()
+    slot_acquired = asyncio.Event()
+    monkeypatch.setattr("app.downloader.DOWNLOAD_RETRY_DELAYS", (0.25,))
+    monkeypatch.setattr("app.downloader.DOWNLOAD_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr("app.downloader.DOWNLOAD_NO_PROGRESS_TIMEOUT_SECONDS", 10.0)
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def get_file(self, file_id, file_size, offset, limit=0):
+            self.calls += 1
+            if self.calls == 1:
+                first_attempt.set()
+                if False:
+                    yield b""
+                return
+            yield payload
+
+    class FakeDatabase:
+        def create_download(self, *args):
+            return 31
+
+        def update_download(self, download_id, **kwargs):
+            updates.append((download_id, kwargs))
+
+    client = FakeClient()
+    service = DownloaderService(
+        FakeDatabase(),
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            max_concurrent_downloads=lambda: 1,
+        ),
+        SimpleNamespace(),
+    )
+    monkeypatch.setattr("app.downloader.FileId.decode", lambda file_id: file_id)
+    task = asyncio.create_task(
+        service._download_message(
+            message=SimpleNamespace(id=51),
+            media=SimpleNamespace(
+                file_id="file", file_size=len(payload), file_name="retry.mp4"
+            ),
+            media_type="video",
+            file_name="retry.mp4",
+            chat_id=1,
+            chat_title="Retry",
+            destination_override=destination,
+            client_override=client,
+        )
+    )
+    await asyncio.wait_for(first_attempt.wait(), timeout=1)
+    await asyncio.sleep(0.02)
+
+    async def probe_slot():
+        async with service._download_slot():
+            slot_acquired.set()
+
+    probe = asyncio.create_task(probe_slot())
+    await asyncio.wait_for(slot_acquired.wait(), timeout=0.5)
+    assert not task.done()
+    await probe
+    assert await asyncio.wait_for(task, timeout=2) is True
+    assert client.calls == 2
+    assert destination.read_bytes() == payload
+    assert service._download_slots_in_use == 0
+    assert any(update[1].get("status") == "retry_wait" for update in updates)
+
+
+@pytest.mark.asyncio
+async def test_no_progress_retry_budget_stops_automatic_retries(tmp_path: Path, monkeypatch):
+    destination = tmp_path / "stalled.mp4"
+    updates = []
+    monkeypatch.setattr("app.downloader.TELEGRAM_TRANSFER_STALL_TIMEOUT", 0.02)
+    monkeypatch.setattr("app.downloader.DOWNLOAD_NO_PROGRESS_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr("app.downloader.DOWNLOAD_MAX_ATTEMPTS", 4)
+    monkeypatch.setattr("app.downloader.DOWNLOAD_RETRY_DELAYS", (0.0, 0.0, 0.0))
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def get_file(self, file_id, file_size, offset, limit=0):
+            self.calls += 1
+            await asyncio.sleep(1)
+            if False:
+                yield b""
+            return
+
+    client = FakeClient()
+    service = DownloaderService(
+        SimpleNamespace(
+            create_download=lambda *args: 41,
+            update_download=lambda download_id, **kwargs: updates.append(
+                (download_id, kwargs)
+            ),
+        ),
+        SimpleNamespace(
+            download_dir=lambda: tmp_path,
+            max_concurrent_downloads=lambda: 1,
+        ),
+        SimpleNamespace(),
+    )
+    monkeypatch.setattr("app.downloader.FileId.decode", lambda file_id: file_id)
+
+    success = await service._perform_download_message(
+        message=SimpleNamespace(id=61),
+        media=SimpleNamespace(file_id="file", file_size=10, file_name="stalled.mp4"),
+        media_type="video",
+        file_name="stalled.mp4",
+        chat_id=1,
+        chat_title="Stalled",
+        destination_override=destination,
+        client_override=client,
+    )
+
+    assert success is False
+    assert client.calls == 1
+    failed = [update[1] for update in updates if update[1].get("status") == "failed"]
+    assert failed
+    assert failed[-1]["error_code"] == TelegramDataUnavailableError.__name__
+    assert "无进度" in failed[-1]["error"]
+    assert "已停止自动重试" in failed[-1]["error"]
+
+
+def test_media_specific_no_data_failures_do_not_trip_circuit_breaker():
+    service = DownloaderService(SimpleNamespace(), SimpleNamespace(), None)
+    service.state = "running"
+
+    for index in range(CIRCUIT_BREAKER_FAILURE_THRESHOLD):
+        service._record_terminal_failure(
+            f"no-data-{index}", count_toward_circuit=False
+        )
+
+    assert service.state == "running"
+    assert service._consecutive_terminal_failures == 0
