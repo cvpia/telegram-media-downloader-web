@@ -30,6 +30,8 @@ from app.settings_service import SettingsService
 
 logger = logging.getLogger(__name__)
 TELEGRAM_STREAM_CHUNK_SIZE = 1024 * 1024
+TELEGRAM_STREAM_RETRY_ATTEMPTS = 3
+TELEGRAM_STREAM_RETRY_DELAYS = (0.25, 0.75)
 TELEGRAM_CONNECT_TIMEOUT_SECONDS = 20.0
 TELEGRAM_CONNECTION_COOLDOWN_SECONDS = 30.0
 
@@ -616,18 +618,27 @@ class TelegramManager:
             self._message_objects.pop(next(iter(self._message_objects)))
 
     async def _get_message_object(
-        self, client: Client, dialog_id: str, message_id: int
+        self,
+        client: Client,
+        dialog_id: int | str,
+        message_id: int,
+        *,
+        cache_key: str | None = None,
+        refresh: bool = False,
     ) -> Any:
-        key = (str(dialog_id), int(message_id))
-        cached = self._message_objects.get(key)
-        if cached is not None:
-            return cached
+        key = (str(cache_key if cache_key is not None else dialog_id), int(message_id))
+        if refresh:
+            self._message_objects.pop(key, None)
+        else:
+            cached = self._message_objects.get(key)
+            if cached is not None:
+                return cached
         message = await client.get_messages(dialog_id, message_ids=message_id)
         if isinstance(message, list):
             message = message[0] if message else None
         if message is None:
             raise ValueError("消息不存在或已被删除")
-        self._remember_message(dialog_id, message)
+        self._remember_message(key[0], message)
         return message
 
     async def list_dialog_messages(
@@ -880,10 +891,18 @@ class TelegramManager:
         return None
 
     async def get_message_media_stream(
-        self, dialog_id: str, message_id: int
+        self,
+        dialog_id: str,
+        message_id: int,
+        *,
+        client: Client | None = None,
+        cache_key: str | None = None,
     ) -> tuple[Callable[[int, int], AsyncIterator[bytes]], str, int]:
-        client = await self.get_client()
-        message = await self._get_message_object(client, dialog_id, message_id)
+        if client is None:
+            client = await self.get_client()
+        message = await self._get_message_object(
+            client, dialog_id, message_id, cache_key=cache_key
+        )
         media_type, media = self._message_media(message)
         if media is None:
             raise ValueError("该消息不包含可播放媒体")
@@ -913,29 +932,65 @@ class TelegramManager:
             if start > end or start >= total_size:
                 raise ValueError("请求范围超出媒体大小")
 
-            chunk_offset = start // TELEGRAM_STREAM_CHUNK_SIZE
-            last_chunk = (end + TELEGRAM_STREAM_CHUNK_SIZE) // TELEGRAM_STREAM_CHUNK_SIZE
-            chunk_limit = max(1, last_chunk - chunk_offset)
-
             async def chunks() -> AsyncIterator[bytes]:
-                remaining = end - start + 1
-                skip = start % TELEGRAM_STREAM_CHUNK_SIZE
-                first = True
-                async for chunk in client.stream_media(
-                    message, offset=chunk_offset, limit=chunk_limit
-                ):
-                    data = bytes(chunk)
-                    if first:
-                        data = data[skip:]
-                        first = False
-                    if not data:
-                        continue
-                    if len(data) > remaining:
-                        data = data[:remaining]
-                    remaining -= len(data)
-                    yield data
-                    if remaining <= 0:
-                        break
+                cursor = start
+                attempt = 0
+                while cursor <= end:
+                    attempt += 1
+                    try:
+                        active_message = message
+                        if attempt > 1:
+                            active_message = await self._get_message_object(
+                                client,
+                                dialog_id,
+                                message_id,
+                                cache_key=cache_key,
+                                refresh=True,
+                            )
+                        remaining = end - cursor + 1
+                        chunk_offset = cursor // TELEGRAM_STREAM_CHUNK_SIZE
+                        chunk_limit = max(
+                            1,
+                            end // TELEGRAM_STREAM_CHUNK_SIZE - chunk_offset + 1,
+                        )
+                        skip = cursor % TELEGRAM_STREAM_CHUNK_SIZE
+                        first = True
+                        async for chunk in client.stream_media(
+                            active_message,
+                            offset=chunk_offset,
+                            limit=chunk_limit,
+                        ):
+                            data = bytes(chunk)
+                            if first:
+                                data = data[skip:]
+                                first = False
+                            if not data:
+                                continue
+                            if len(data) > remaining:
+                                data = data[:remaining]
+                            cursor += len(data)
+                            yield data
+                            if cursor > end:
+                                return
+                            remaining = end - cursor + 1
+                        raise RuntimeError("Telegram 在线播放流提前结束")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if attempt >= TELEGRAM_STREAM_RETRY_ATTEMPTS:
+                            raise
+                        delay = TELEGRAM_STREAM_RETRY_DELAYS[
+                            min(attempt - 1, len(TELEGRAM_STREAM_RETRY_DELAYS) - 1)
+                        ]
+                        logger.warning(
+                            "Telegram media stream interrupted for message %s at byte %s; retrying (%s/%s): %s",
+                            message_id,
+                            cursor,
+                            attempt,
+                            TELEGRAM_STREAM_RETRY_ATTEMPTS,
+                            exc,
+                        )
+                        await asyncio.sleep(delay)
 
             return chunks()
 

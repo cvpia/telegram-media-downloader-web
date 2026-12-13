@@ -932,10 +932,36 @@ def create_app(runtime: RuntimeConfig | None = None) -> FastAPI:
         chat = services.database.get_chat(int(record["chat_id"]))
         if chat is None or not chat.get("chat_ref"):
             raise HTTPException(status_code=404, detail="频道信息不存在")
-        try:
-            stream_factory, media_type, total_size = await services.telegram.get_message_media_stream(
-                str(chat["chat_ref"]), int(record["message_id"])
+
+        raw_ref = str(chat["chat_ref"]).strip()
+        effective_ref: int | str = raw_ref
+        stream_client: Any | None = None
+        cache_key: str | None = None
+        if raw_ref.startswith("bot:"):
+            stream_client = services.bot.resume_client_for(raw_ref)
+            if stream_client is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Telegram Bot 尚未就绪，暂时无法在线播放 Bot 收件箱任务",
+                )
+            bot_ref = raw_ref.split(":", 1)[1].strip()
+            effective_ref = (
+                int(bot_ref) if bot_ref.lstrip("-").isdigit() else bot_ref
             )
+            cache_key = raw_ref
+
+        try:
+            if stream_client is None:
+                stream_factory, media_type, total_size = await services.telegram.get_message_media_stream(
+                    str(effective_ref), int(record["message_id"])
+                )
+            else:
+                stream_factory, media_type, total_size = await services.telegram.get_message_media_stream(
+                    str(effective_ref),
+                    int(record["message_id"]),
+                    client=stream_client,
+                    cache_key=cache_key,
+                )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return telegram_media_stream_response(

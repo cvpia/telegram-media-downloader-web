@@ -2,7 +2,7 @@
 
 基于 FastAPI 重写的 Telegram 媒体下载器。目标是把原项目需要手工编辑 YAML、进入终端完成首次登录的流程，改成浏览器内一次完成。
 
-当前版本：**3.21.1**
+当前版本：**3.22.0**
 
 ## 功能
 - `/` 直接进入视频首页，未完成配置时自动跳转配置向导；下载监控位于 `/dashboard`
@@ -25,12 +25,14 @@
 - 频道消息使用轻量缩略图预览，点击视频图会在页面内流式在线播放，点击图片可查看原图，并可直接保存到 downloads/频道名称
 - 下载历史改为手动刷新，不再每隔几秒清空重绘当前页
 - 下载监控使用选项卡分别查看正在下载、下载队列、下载历史和下载来源；正在传输与等待调度不再混排
+- 下载队列和正在下载中的视频、音频支持直接在线播放；Bot 收件箱任务使用 Bot 客户端读取，流中断后会自动刷新文件引用并续传
 - 下载历史只显示已结束任务，图片缩略图按需加载；视频不再后台预加载，避免抢占播放连接
 - 下载历史支持成功/失败分类筛选、页码跳转和直接输入页码跳转
 - 下载监控显示当前已下载进度和累计使用流量
 - 下载引擎从单路分块请求开始，稳定后逐步提高到设置的最大并发；遇到限流或异常时自动降速
 - 全局去重覆盖所有频道：相同 Telegram 文件在下载前直接跳过；独立重传的同内容文件使用 SHA-256 内容指纹识别，保留第一份，不再保存不同名字的重复文件
 - 下载中断后保留临时文件，重新开始时自动恢复未完成任务并从已下载的分块继续传输；隐藏 Bot 收件箱任务也会在服务重启后恢复；超过 6 小时的 0 字节任务会转入失败记录，避免悬挂在队列
+- Bot 直接接收的媒体按目录模板归档，默认使用 `Bot 收件箱/年份/年月/媒体类型`，可直接从文件路径判断下载时间
 - 自动重试仅处理有下载进度且未耗尽次数的失败资源；重试等待会释放下载槽，避免旧坏资源阻塞新视频
 - 单文件连续无进度达到总时限后会提前停止自动重试，0 字节媒体失败不会触发全局熔断
 - 下载监控可设置下一次频道检查的北京时间，并可调整每轮自动检查间隔（1 至 1440 分钟）
@@ -130,7 +132,7 @@ Docker Hub 镜像：
 > 默认 Dockerfile 使用 DaoCloud 的 Python 基础镜像和阿里云 PyPI 源；构建时可通过 `PYTHON_IMAGE`、`PIP_INDEX_URL` 覆盖。
 
 ```bash
-docker pull xxoo520zls/telegram-media-downloader-web:3.21.1
+docker pull xxoo520zls/telegram-media-downloader-web:3.22.0
 ```
 
 国内网络可使用 1ms.run 国内加速源拉取同一个镜像：
@@ -138,7 +140,7 @@ docker pull xxoo520zls/telegram-media-downloader-web:3.21.1
 ```bash
 docker pull docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest
 docker tag docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest \
-  xxoo520zls/telegram-media-downloader-web:3.21.1
+  xxoo520zls/telegram-media-downloader-web:3.22.0
 ```
 
 也可以直接使用 Compose 构建并启动（配置中的 `image` 会同步标记本地构建结果）：
@@ -185,7 +187,7 @@ docker run -d \
   -v "$PWD/data:/data" \
   -v "$PWD/downloads:/downloads" \
   --restart unless-stopped \
-  xxoo520zls/telegram-media-downloader-web:3.21.1
+  xxoo520zls/telegram-media-downloader-web:3.22.0
 ```
 
 ## 本地开发

@@ -1589,7 +1589,11 @@ async def test_start_bot_download_uses_bot_client(tmp_path: Path, monkeypatch):
     database = SimpleNamespace(
         ensure_download_chat=lambda chat_ref, title: {"id": 5}
     )
-    settings = SimpleNamespace(download_dir=lambda: tmp_path)
+    settings = SimpleNamespace(
+        download_dir=lambda: tmp_path,
+        folder_parts=lambda: ["chat_title", "media_type"],
+        filename_template=lambda: "{message_id} - {file_name}",
+    )
     service = DownloaderService(database, settings, SimpleNamespace())
 
     async def fake_run_direct_download(**kwargs):
@@ -1604,6 +1608,14 @@ async def test_start_bot_download_uses_bot_client(tmp_path: Path, monkeypatch):
     assert result["status"] == "queued"
     assert captured["client"] is bot_client
     assert captured["message"] is message
+    assert captured["destination"] == (
+        tmp_path
+        / "Bot 收件箱"
+        / "2025"
+        / "2025-01"
+        / "video"
+        / "88 - bot-video.mp4"
+    )
 
 
 @pytest.mark.asyncio

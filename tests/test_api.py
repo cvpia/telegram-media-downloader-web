@@ -1230,6 +1230,59 @@ def test_queued_telegram_media_streams_without_local_file(
     assert not local_path.exists()
 
 
+def test_bot_queue_telegram_media_uses_bot_client(
+    client: TestClient, monkeypatch, tmp_path: Path
+):
+    initialize_admin(client)
+    services = client.app.state.services
+    chat = services.database.ensure_download_chat("bot:321", "Bot 收件箱")
+    record_id = services.database.create_download(
+        chat["id"], "Bot 收件箱", 99, str(tmp_path / "pending.mp4"), "video", 8
+    )
+    bot_client = object()
+    captured = {}
+
+    monkeypatch.setattr(
+        services.bot,
+        "resume_client_for",
+        lambda chat_ref: bot_client if chat_ref == "bot:321" else None,
+    )
+    monkeypatch.setattr(type(services.settings), "telegram_connected", property(lambda _: True))
+
+    async def fake_stream(dialog_id, message_id, *, client=None, cache_key=None):
+        captured.update(
+            {
+                "dialog_id": dialog_id,
+                "message_id": message_id,
+                "client": client,
+                "cache_key": cache_key,
+            }
+        )
+
+        def stream_range(start, end):
+            async def chunks():
+                yield b"telegram"[start : end + 1]
+
+            return chunks()
+
+        return stream_range, "video/mp4", 8
+
+    monkeypatch.setattr(services.telegram, "get_message_media_stream", fake_stream)
+    response = client.get(
+        f"/api/downloads/{record_id}/telegram-media",
+        headers={"Range": "bytes=1-4"},
+    )
+
+    assert response.status_code == 206, response.text
+    assert response.content == b"eleg"
+    assert captured == {
+        "dialog_id": "321",
+        "message_id": 99,
+        "client": bot_client,
+        "cache_key": "bot:321",
+    }
+
+
 def test_home_library_paginates_twenty_and_lists_every_channel(client: TestClient):
     initialize_admin(client)
     services = client.app.state.services

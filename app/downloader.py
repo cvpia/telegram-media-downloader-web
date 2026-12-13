@@ -19,7 +19,11 @@ from pyrogram.file_id import FileId
 from app.database import Database
 from app.download_filter import build_filter_context, compile_download_filter
 from app.schemas import parse_date_bound
-from app.settings_service import SettingsService
+from app.settings_service import (
+    DEFAULT_FILENAME_TEMPLATE,
+    DEFAULT_FOLDER_PARTS,
+    SettingsService,
+)
 from app.telegram_manager import TelegramManager
 from app.telegram_transfer import AdaptiveTransferGate
 
@@ -304,6 +308,23 @@ def build_destination(
         max_bytes=MAX_FILENAME_BYTES - len(extension.encode("utf-8")),
     )
     return safe_destination(root, parts, f"{rendered}{extension}")
+
+
+def ensure_bot_folder_parts(folder_parts: list[str]) -> list[str]:
+    """Guarantee date-based folders for files received by the Bot."""
+
+    parts = list(dict.fromkeys(folder_parts))
+    for required in ("chat_title", "year", "month"):
+        if required in parts:
+            continue
+        if required == "chat_title":
+            parts.insert(0, required)
+            continue
+        insert_at = parts.index("chat_title") + 1
+        if required == "month" and "year" in parts:
+            insert_at = max(insert_at, parts.index("year") + 1)
+        parts.insert(insert_at, required)
+    return parts
 
 
 def build_group_destination(
@@ -1636,8 +1657,22 @@ class DownloaderService:
         hidden_chat = self.database.ensure_download_chat(
             f"bot:{getattr(message.chat, 'id', 'inbox')}", chat_title
         )
-        destination = build_group_destination(
+        folder_parts_getter = getattr(self.settings, "folder_parts", None)
+        filename_template_getter = getattr(self.settings, "filename_template", None)
+        folder_parts = ensure_bot_folder_parts(
+            list(folder_parts_getter())
+            if callable(folder_parts_getter)
+            else list(DEFAULT_FOLDER_PARTS)
+        )
+        filename_template = (
+            str(filename_template_getter())
+            if callable(filename_template_getter)
+            else DEFAULT_FILENAME_TEMPLATE
+        )
+        destination = build_destination(
             self.settings.download_dir(),
+            folder_parts,
+            filename_template,
             chat_title,
             media_type,
             message,

@@ -24,7 +24,7 @@ docker compose ps
 ## 预构建镜像
 
 \`\`\`bash
-docker pull xxoo520zls/telegram-media-downloader-web:3.21.1
+docker pull xxoo520zls/telegram-media-downloader-web:3.22.0
 docker compose up -d
 \`\`\`
 
@@ -33,7 +33,7 @@ docker compose up -d
 \`\`\`bash
 docker pull docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest
 docker tag docker.1ms.run/xxoo520zls/telegram-media-downloader-web:latest \
-  xxoo520zls/telegram-media-downloader-web:3.21.1
+  xxoo520zls/telegram-media-downloader-web:3.22.0
 \`\`\`
 
 ## Python 原生运行

@@ -646,6 +646,57 @@ async def test_get_message_media_stream_slices_requested_range(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_get_message_media_stream_refreshes_message_and_resumes_after_interruption(
+    tmp_path, monkeypatch
+):
+    manager = TelegramManager(settings=None, session_dir=tmp_path)
+    media = SimpleNamespace(
+        file_name="clip.mp4",
+        mime_type="video/mp4",
+        file_size=TELEGRAM_STREAM_CHUNK_SIZE * 2,
+    )
+    message = SimpleNamespace(
+        id=32,
+        photo=None,
+        video=media,
+        audio=None,
+        document=None,
+        voice=None,
+        video_note=None,
+        animation=None,
+    )
+    refreshed = SimpleNamespace(**vars(message))
+    manager._message_objects[("-100123", 32)] = message
+    fetch_calls = []
+    stream_calls = []
+
+    class FakeClient:
+        async def get_messages(self, dialog_id, message_ids):
+            fetch_calls.append((dialog_id, message_ids))
+            return refreshed
+
+        async def stream_media(self, message_arg, offset, limit):
+            stream_calls.append((message_arg, offset, limit))
+            if message_arg is message:
+                yield b"abcd"
+                raise RuntimeError("temporary Telegram interruption")
+            yield b"abcdefghijklmnop"
+
+    async def fake_get_client():
+        return FakeClient()
+
+    monkeypatch.setattr(manager, "get_client", fake_get_client)
+    monkeypatch.setattr("app.telegram_manager.TELEGRAM_STREAM_RETRY_DELAYS", (0, 0))
+    stream_range, _, _ = await manager.get_message_media_stream("-100123", 32)
+    chunks = [chunk async for chunk in stream_range(0, 9)]
+
+    assert b"".join(chunks) == b"abcdefghij"
+    assert fetch_calls == [("-100123", 32)]
+    assert stream_calls[0] == (message, 0, 1)
+    assert stream_calls[1] == (refreshed, 0, 1)
+
+
+@pytest.mark.asyncio
 async def test_list_dialog_messages_uses_before_id_for_older_page(tmp_path, monkeypatch):
     manager = TelegramManager(settings=None, session_dir=tmp_path)
     older = SimpleNamespace(
